@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.media.Image
 import android.util.Log
 import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.framework.image.MPImage
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
@@ -71,7 +72,7 @@ class OneEuro(private val n: Int, var minCutoff: Float, private val beta: Float,
 
 /**
  * Rastreamento de mãos com MediaPipe Hand Landmarker.
- * A imagem vem da câmera do próprio ARCore (a câmera não pode ser aberta duas vezes).
+ * Recebe YUV e pose da fonte de câmera ativa.
  */
 class HandTracker(
     private val ctx: Context,
@@ -96,7 +97,7 @@ class HandTracker(
         private const val PINCH_REL_MAX = 0.58f
     }
 
-    /** Dados de um quadro da câmera (copiados na GL thread). Reaproveitado: só há 1 job por vez. */
+    /** Dados de um quadro da câmera (copiados na thread de captura). Reaproveitado: só há 1 job por vez. */
     class Job {
         var y = ByteArray(0)
         var u = ByteArray(0)
@@ -111,6 +112,7 @@ class HandTracker(
         var fx = 0f; var fy = 0f; var cx = 0f; var cy = 0f
         var tsNs = 0L
         var submitNs = 0L
+        internal var sourceGeneration = 0
 
         fun copyFrom(img: Image) {
             w = img.width
@@ -139,6 +141,10 @@ class HandTracker(
     private val qLock = Any()
     private var proc = -1
     private var pend = -1
+    private var sourceGeneration = 0
+    private val lifecycle = Any()
+    private var requested = false
+    private var stopping = false
 
     // diagnóstico (mostrado no painel dentro do VR)
     @Volatile var stage = "aguardando"
@@ -186,6 +192,7 @@ class HandTracker(
 
     private var argb = IntArray(0)
     private var bmp: Bitmap? = null
+    private var mpImage: MPImage? = null
     private var lastTsMs = 0L
 
     // estado por mão (0 = esquerda, 1 = direita)
@@ -203,8 +210,13 @@ class HandTracker(
     private val rvF = FloatArray(2)
     private var swapVotes = 3      // >= 0: o rótulo do MediaPipe vem invertido (imagem não espelhada)
 
-    fun start() {
-        if (running) return
+    fun start() = synchronized(lifecycle) {
+        requested = true
+        if (thread == null) startWorker()
+    }
+
+    private fun startWorker() {
+        stopping = false
         sem.drainPermits()
         synchronized(qLock) { pend = -1; proc = -1 }
         errorShown = false
@@ -215,61 +227,76 @@ class HandTracker(
         thread = Thread({ run() }, "hand-tracker").also { it.start() }
     }
 
-    fun stop() {
-        running = false
-        sem.release()
-        try { thread?.join(1500) } catch (_: Exception) {}
-        thread = null
+    fun stop() = synchronized(lifecycle) {
+        requested = false
+        stopping = thread != null
         ready = false
-        latest = null
+        running = false
+        resetFrames()
+        sem.release()
+        st.handState = 0
     }
 
-    /**
-     * Chamado pela GL thread a cada quadro novo da câmera. [fill] preenche o buffer livre; se já havia um quadro
-     * esperando, ele é substituído pelo mais novo.
-     */
-    fun submit(fill: (Job) -> Unit) {
-        synchronized(qLock) {
-            val target = if (pend >= 0) pend else if (proc == 0) 1 else 0
-            fill(buffers[target])
-            pend = target
-        }
+    fun resetFrames() = synchronized(qLock) {
+        sourceGeneration++
+        pend = -1
+        latest = null
+        st.dotsSeen = false
+    }
+
+    /** O quadro pendente é substituído pelo mais recente. A imagem é copiada antes de seu fechamento. */
+    fun submit(fill: (Job) -> Boolean): Boolean = synchronized(qLock) {
+        if (!ready || !running) return false
+        val target = if (pend >= 0) pend else if (proc == 0) 1 else 0
+        val job = buffers[target]
+        if (!fill(job)) return false
+        job.sourceGeneration = sourceGeneration
+        pend = target
         submitted++
         subCnt++
         val tc = System.nanoTime()
         if (tc - subT > 1_000_000_000L) { camFps = subCnt; subCnt = 0; subT = tc }
-        sem.drainPermits()
-        sem.release()
+        if (sem.availablePermits() == 0) sem.release()
+        true
+    }
+
+    private fun publish(job: Job, frame: HandsFrame) = synchronized(qLock) {
+        if (!running || job.sourceGeneration != sourceGeneration) return@synchronized
+        latest = frame
+        st.handState = if (frame.valid.any { it }) 3 else 2
     }
 
     // ------------------------------------------------------------------ thread
     private fun run() {
         try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY) } catch (_: Throwable) {}
+        if (!running) return finishWorker()
         st.handState = 1
         stage = "baixando/carregando…"
         var consecutiveErrors = 0
         try {
-            val lm = createLandmarker()
-            if (lm == null && st.handSource != 1) {
-                st.handState = 0
-                running = false
-                return
-            }
-            // modo "controle com bolinhas": não depende do modelo de mãos (se ele não carregou, segue só com o detector de bolinhas)
-            if (lm != null) landmarker = lm else builtHands = wantHands
+            val lm = if (st.handSource == 1) null else createLandmarker()
+            landmarker = lm
+            if (!running || (lm == null && st.handSource != 1)) return
+            // O detector de bolinhas também funciona sem o modelo.
+            if (lm == null) builtHands = wantHands
             stage = "pronto"
-            for (h in 0..1) { filters[h].reset(); active[h] = false }
-            ready = true
-            busy = false
-            st.handState = 2
+            Log.i("VRRoom", if (lm == null) "Detector de bolinhas pronto" else "MediaPipe pronto ($delegateName)")
+            synchronized(lifecycle) {
+                if (!running) return
+                ready = true
+                busy = false
+                st.handState = 2
+            }
             var lastProcNs = 0L
+            var processedGeneration = -1
+            var firstFrame = true
             while (running) {
                 // teto de FPS (padrão 30): o laço antes processava TODO quadro da câmera o mais rápido possível, o que esquentava o aparelho
                 val gapNs = 1_000_000_000L / st.handMaxFps.coerceIn(10, 60)
                 val waitNs = gapNs - (System.nanoTime() - lastProcNs)
                 if (waitNs > 1_000_000L) { try { Thread.sleep(waitNs / 1_000_000L) } catch (_: InterruptedException) { break } }
                 lastProcNs = System.nanoTime()
-                if (builtHands != wantHands || switchTo != null) {
+                if (landmarker != null && (builtHands != wantHands || switchTo != null)) {
                     busy = true
                     rebuild()
                     busy = false
@@ -286,7 +313,25 @@ class HandTracker(
                 if (idx < 0) continue
                 try {
                     val t0 = System.nanoTime()
-                    process(buffers[idx])
+                    val job = buffers[idx]
+                    if (processedGeneration != job.sourceGeneration) {
+                        processedGeneration = job.sourceGeneration
+                        firstFrame = true
+                        for (h in 0..1) {
+                            filters[h].reset()
+                            active[h] = false
+                            pinchState[h] = false
+                            conf[h] = 0
+                            offCount[h] = 0
+                        }
+                        lastSeenNs = 0L
+                        dotInit = false
+                    }
+                    process(job)
+                    if (firstFrame) {
+                        Log.i("VRRoom", "Primeiro quadro processado: ${job.w}x${job.h}, rotação ${job.rot}")
+                        firstFrame = false
+                    }
                     lastMs = (System.nanoTime() - t0) / 1_000_000L
                     processed++
                     consecutiveErrors = 0
@@ -309,7 +354,8 @@ class HandTracker(
                         consecutiveErrors = 0
                         if (landmarker == null) running = false
                     }
-                    if (!errorShown) {
+                    if (!usingGpu && consecutiveErrors >= 5) return
+                    if (!errorShown && running) {
                         errorShown = true
                         onMessage("Erro no rastreamento de mãos: ${e.javaClass.simpleName} ${e.message ?: ""}")
                     }
@@ -322,11 +368,30 @@ class HandTracker(
             lastError = "${e.javaClass.simpleName} ${e.message ?: ""}"
             onMessage("Rastreamento de mãos não iniciou: ${e.javaClass.simpleName} ${e.message ?: ""}")
         } finally {
-            try { landmarker?.close() } catch (_: Exception) {}
-            landmarker = null
+            finishWorker()
+        }
+    }
+
+    private fun finishWorker() {
+        try { landmarker?.close() } catch (_: Exception) {}
+        landmarker = null
+        switchTo = null
+        benchPhase = 0
+        benchN = 0
+        benchSum = 0L
+        mpImage?.close()
+        mpImage = null
+        bmp?.let { if (!it.isRecycled) it.recycle() }
+        bmp = null
+        argb = IntArray(0)
+        synchronized(lifecycle) {
+            val restart = stopping && requested
             ready = false
             running = false
+            thread = null
+            resetFrames()
             st.handState = 0
+            if (restart) startWorker()
         }
     }
 
@@ -335,14 +400,29 @@ class HandTracker(
         if (!(f.exists() && f.length() > 1_000_000L)) {
             try {
                 onMessage("Baixando o modelo de mãos (~8 MB), só na primeira vez…")
-                val tmp = File(ctx.filesDir, "$MODEL_FILE.part")
                 val c = URL(MODEL_URL).openConnection() as HttpURLConnection
                 c.connectTimeout = 15000
-                c.readTimeout = 30000
-                c.inputStream.use { i -> tmp.outputStream().use { o -> i.copyTo(o) } }
-                if (tmp.length() < 1_000_000L) throw RuntimeException("arquivo incompleto")
-                tmp.renameTo(f)
+                c.readTimeout = 5000
+                val tmp = File.createTempFile("hand-model-", ".part", ctx.filesDir)
+                try {
+                    c.inputStream.use { input ->
+                        tmp.outputStream().use { output ->
+                            val buffer = ByteArray(32 * 1024)
+                            while (running) {
+                                val n = input.read(buffer)
+                                if (n < 0) break
+                                output.write(buffer, 0, n)
+                            }
+                        }
+                    }
+                    if (!running) return null
+                    check(tmp.length() >= 1_000_000L && tmp.renameTo(f)) { "arquivo incompleto" }
+                } finally {
+                    c.disconnect()
+                    if (tmp.exists()) tmp.delete()
+                }
             } catch (e: Exception) {
+                if (!running) return null
                 stage = "FALHA no download"
                 lastError = "${e.javaClass.simpleName} ${e.message ?: ""}"
                 onMessage("Não consegui baixar o modelo de mãos. Coloque o arquivo hand_landmarker.task em app/src/main/assets/ (veja o LEIA-ME.txt).")
@@ -358,16 +438,17 @@ class HandTracker(
         val bb = BaseOptions.builder()
         if (fromAssets) bb.setModelAssetPath(MODEL_FILE) else bb.setModelAssetBuffer(modelBuf!!)
         val base = bb.setDelegate(delegate).build()
+        val hands = wantHands
         val opts = HandLandmarker.HandLandmarkerOptions.builder()
             .setBaseOptions(base)
-            .setNumHands(wantHands)
+            .setNumHands(hands)
             .setMinHandDetectionConfidence(0.5f)
             .setMinHandPresenceConfidence(0.5f)
             .setMinTrackingConfidence(0.5f)
             .setRunningMode(RunningMode.VIDEO)
             .build()
         val lmk = HandLandmarker.createFromOptions(ctx, opts)
-        builtHands = wantHands
+        builtHands = hands
         return lmk
     }
 
@@ -495,6 +576,9 @@ class HandTracker(
         }
         var bm = bmp
         if (bm == null || bm.isRecycled || bm.width != ow || bm.height != oh) {
+            mpImage?.close()
+            mpImage = null
+            if (bm != null && !bm.isRecycled) bm.recycle()
             bm = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888)
             bmp = bm
         }
@@ -546,6 +630,9 @@ class HandTracker(
         }
         var bm = bmp
         if (bm == null || bm.isRecycled || bm.width != ow || bm.height != oh) {
+            mpImage?.close()
+            mpImage = null
+            if (bm != null && !bm.isRecycled) bm.recycle()
             bm = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888)
             bmp = bm
         }
@@ -640,8 +727,7 @@ class HandTracker(
         val vels = Array(2) { if (it == slot) dotVel.copyOf() else FloatArray(3) }
         val ratios = FloatArray(2) { 1f }
         val latNs = (System.nanoTime() - j.submitNs).coerceIn(0L, 400_000_000L)
-        latest = HandsFrame(valid, pts, vels, BooleanArray(2), ratios, BooleanArray(2), latNs, now)
-        st.handState = if (live) 3 else 2
+        publish(j, HandsFrame(valid, pts, vels, BooleanArray(2), ratios, BooleanArray(2), latNs, now))
     }
 
     private fun process(j: Job) {
@@ -655,25 +741,18 @@ class HandTracker(
         val oh = bm.height
         val sc = if (half) 0.5f else 1f
 
-        // intrínsecos da imagem já girada (e reduzida)
-        val fx0: Float; val fy0: Float; val cx0: Float; val cy0: Float
-        when (j.rot) {
-            90 -> { fx0 = j.fy; fy0 = j.fx; cx0 = j.h - j.cy; cy0 = j.cx }
-            180 -> { fx0 = j.fx; fy0 = j.fy; cx0 = j.w - j.cx; cy0 = j.h - j.cy }
-            270 -> { fx0 = j.fy; fy0 = j.fx; cx0 = j.cy; cy0 = j.w - j.cx }
-            else -> { fx0 = j.fx; fy0 = j.fy; cx0 = j.cx; cy0 = j.cy }
-        }
-        val fx = fx0 * sc
-        val fy = fy0 * sc
-        val cx = cx0 * sc
-        val cy = cy0 * sc
+        val geometry = CameraImageGeometry(j.w, j.h, j.rot, j.fx, j.fy, j.cx, j.cy)
+        val fx = geometry.orientedFx * sc
+        val fy = geometry.orientedFy * sc
+        val cx = geometry.orientedCx * sc
+        val cy = geometry.orientedCy * sc
 
         var ts = j.tsNs / 1_000_000L
         if (ts <= lastTsMs) ts = lastTsMs + 1
         lastTsMs = ts
         phase = "detectar"
-        // IMPORTANTE: não chamar mp.close() — isso recicla o Bitmap, que é reaproveitado a cada quadro
-        val mp = BitmapImageBuilder(bm).build()
+        // VIDEO é síncrono. Reutiliza o Bitmap e o MPImage entre quadros da mesma resolução.
+        val mp = mpImage ?: BitmapImageBuilder(bm).build().also { mpImage = it }
         val res = lm.detectForVideo(mp, ts)
         phase = "3D"
 
@@ -871,7 +950,6 @@ class HandTracker(
         val ratios = FloatArray(2) { ratioOut[it] }
         val closing = BooleanArray(2) { valid[it] && closingS[it] }
         val latNs = (System.nanoTime() - j.submitNs).coerceIn(0L, 400_000_000L)
-        latest = HandsFrame(valid, pts, vels, pinch, ratios, closing, latNs, now)
-        st.handState = if (valid[0] || valid[1]) 3 else 2
+        publish(j, HandsFrame(valid, pts, vels, pinch, ratios, closing, latNs, now))
     }
 }

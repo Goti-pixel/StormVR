@@ -114,6 +114,18 @@ class VrRoomActivity : Activity() {
     // 6DoF (ARCore)
     private var arSession: Session? = null
     private var installRequested = false
+    private var resumed = false
+    private var cameraPermissionRequested = false
+    private var arFailed = false
+    private var arClosing = false
+    private var handCamera: HandCamera? = null
+    private var cameraTexture: android.graphics.SurfaceTexture? = null
+    private var cameraRotation = -1
+    private var cameraHands = false
+    private var cameraFailures = 0
+    private var cameraRetryAt = 0L
+    private var cameraError = ""
+    private val retryCamera = Runnable { updateTracking() }
 
     // gamepad
     private var axL2 = 0f
@@ -264,6 +276,9 @@ class VrRoomActivity : Activity() {
 
         loadPrefs()
         renderer = VrRenderer(this, state, ui) { s -> runOnUiThread { onTexSurface(s) } }
+        renderer.onArFailure = { session, reason ->
+            runOnUiThread { if (arSession === session) fallBackFromAr(reason) }
+        }
         glView = GLSurfaceView(this).apply {
             setOnTouchListener { _, ev -> if (vrMode && state.fullscreen) { forwardFullscreenTouch(ev); true } else if (vrMode && fingerCtl) { fingerTouch(ev); true } else false }
             setEGLContextClientVersion(2)
@@ -298,20 +313,16 @@ class VrRoomActivity : Activity() {
             state.pcMode = true
             glView.post { enterVr(true) }
         }
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.CAMERA), 77)
-        }
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
         super.onRequestPermissionsResult(code, perms, res)
         if (code == 77) {
             if (res.isNotEmpty() && res[0] == PackageManager.PERMISSION_GRANTED) {
-                if (vrMode) startAr()
+                updateTracking()
             } else {
-                state.sixDof = false
-                state.handsOn = false
-                toast("Sem permissão da câmera: 6DoF e mãos desativados (só rotação).")
+                cameraError = "Permissão da câmera negada"
+                toast("Permita o uso da câmera para ativar mãos, passthrough ou 6DoF.")
             }
         } else if (code == 78) {
             if (vrMode && BleController.hasPermission(this)) BleController.start(applicationContext)
@@ -321,10 +332,12 @@ class VrRoomActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
+        resetCameraAttempts()
         glView.onResume()
         if (vrMode) {
             renderer.startSensors()
-            startAr()
+            updateTracking()
             lastFrameNs = 0L
             Choreographer.getInstance().postFrameCallback(frameCb)
         }
@@ -332,7 +345,8 @@ class VrRoomActivity : Activity() {
 
     override fun onPause() {
         Choreographer.getInstance().removeFrameCallback(frameCb)
-        stopAr()
+        resumed = false
+        updateTracking()
         renderer.stopSensors()
         try { vd?.surface = null } catch (_: Exception) {}
         glView.onPause()
@@ -342,12 +356,11 @@ class VrRoomActivity : Activity() {
     override fun onDestroy() {
         stopPcLink()
         stopHub()
-        stopAr()
+        resumed = false
+        updateTracking()
         tracker = null
         renderer.tracker = null
-        try { arSession?.close() } catch (_: Exception) {}
-        arSession = null
-        renderer.arSession = null
+        renderer.releaseCameraPreview()
         teardownBrowser()
         try { appLauncher?.release() } catch (_: Exception) {}
         appLauncher = null
@@ -778,7 +791,8 @@ class VrRoomActivity : Activity() {
     // =================================================================== navegador em display virtual
     private fun onTexSurface(s: Surface?) {
         texSurface = s
-        if (s == null) return
+        updateTracking()
+        if (s == null || isDestroyed || isFinishing) return
         val src = screenSource
         if (src != null) { src.attach(s, VrState.TEX_W, VrState.TEX_H); return }
         val dpi = dpiFor()
@@ -940,6 +954,8 @@ class VrRoomActivity : Activity() {
         homeUrl = normalizeUrl(urlField.text.toString())
         if (currentUrl.isEmpty()) currentUrl = homeUrl
         vrMode = true
+        cameraPermissionRequested = false
+        resetCameraAttempts()
         applyExtras(); extras?.recenter()
         startPanel.visibility = View.GONE
         glView.visibility = View.VISIBLE
@@ -949,10 +965,10 @@ class VrRoomActivity : Activity() {
         if (!fullscreen) {
             startHub()
             renderer.startSensors()
-            startAr()
+            updateTracking()
         } else if (state.pcMode) {                         // tela cheia + modo PC: só cabeça e mãos (sem controles na tela)
             renderer.startSensors()
-            startAr()
+            updateTracking()
             if (com.stormvr.app.Prefs(this).btForward) startHub()      // controles Bluetooth -> PC mesmo sem a sala
         }                                                  // tela cheia comum = só a página com toque direto
         startPcLink()
@@ -967,7 +983,7 @@ class VrRoomActivity : Activity() {
         stopPcLink()
         state.fullscreen = false
         val diag = tracker?.info()
-        stopAr()
+        updateTracking()
         diagLabel.text = if (diag != null) "Último diagnóstico das mãos: $diag" else ""
         Log.i("VRRoom", "diag mãos: $diag")
         Choreographer.getInstance().removeFrameCallback(frameCb)
@@ -983,54 +999,142 @@ class VrRoomActivity : Activity() {
     }
 
     // =================================================================== 6DoF (ARCore)
-    private fun startAr() {
-        if (!state.sixDof && !state.handsOn && !state.passthrough) { state.arState = 0; return }
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.CAMERA), 77)
+    private fun resetCameraAttempts() {
+        arFailed = false
+        cameraFailures = 0
+        cameraRetryAt = 0
+        cameraError = ""
+        renderer.arErr = ""
+        glView.removeCallbacks(retryCamera)
+    }
+
+    private fun updateTracking() {
+        val active = resumed && vrMode && (!state.fullscreen || state.pcMode)
+        val wantsHands = active && state.handsOn
+        val wantsPreview = active && state.passthrough
+        val wantsAr = active && state.sixDof
+        if (!wantsHands && !wantsPreview && !wantsAr) {
+            glView.removeCallbacks(retryCamera)
+            closeAr()
+            handCamera?.stop()
+            tracker?.stop()
             return
         }
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            closeAr()
+            handCamera?.stop()
+            tracker?.stop()
+            if (!cameraPermissionRequested) {
+                cameraPermissionRequested = true
+                requestPermissions(arrayOf(Manifest.permission.CAMERA), 77)
+            }
+            return
+        }
+        if (wantsHands) startHands() else tracker?.stop()
+        if (arClosing) return
+
+        if (wantsAr && !arFailed) {
+            if (arSession != null) return
+            handCamera?.let {
+                it.stop()
+                return // aguarda onClosed para abrir a mesma câmera no ARCore
+            }
+            if (startAr()) return
+            if (!resumed || arClosing) return
+        } else {
+            closeAr()
+            if (arClosing) return
+        }
+
+        val texture = if (wantsPreview) renderer.previewTexture else null
+        handCamera?.let {
+            if (cameraTexture !== texture || cameraRotation != state.rotation || cameraHands != wantsHands) it.stop()
+            return
+        }
+        if (!(wantsHands || texture != null) || cameraFailures >= 2 || SystemClock.uptimeMillis() < cameraRetryAt) return
+        cameraTexture = texture
+        cameraRotation = state.rotation
+        cameraHands = wantsHands
+        tracker?.resetFrames()
+        val camera = HandCamera(
+            this, cameraRotation, texture, wantsHands, renderer::submitCameraImage,
+            onStarted = { cameraError = "" },
+            onError = { message ->
+                cameraError = message
+                Log.w("VRRoom", message)
+                if (++cameraFailures < 2) {
+                    cameraRetryAt = SystemClock.uptimeMillis() + 750L
+                    glView.postDelayed(retryCamera, 750L)
+                } else {
+                    toast("Câmera indisponível. Verifique a permissão ou outro app usando a câmera.")
+                }
+            },
+            onClosed = {
+                handCamera = null
+                renderer.handCamera = null
+                tracker?.resetFrames()
+                updateTracking()
+            }
+        )
+        handCamera = camera
+        renderer.handCamera = camera
+        camera.start()
+    }
+
+    private fun startAr(): Boolean {
         try {
             val status = ArCoreApk.getInstance().requestInstall(this, !installRequested)
             if (status == ArCoreApk.InstallStatus.INSTALL_REQUESTED) {
                 installRequested = true
-                return
+                arFailed = true // o próximo onResume reavalia a instalação
+                return false
             }
-            var sess = arSession
-            if (sess == null) {
-                sess = Session(this)
-                val cfg = Config(sess)
-                // só o necessário para o rastreamento de movimento: menos CPU = menos latência
-                cfg.updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
-                cfg.planeFindingMode = Config.PlaneFindingMode.DISABLED
-                cfg.lightEstimationMode = Config.LightEstimationMode.DISABLED
-                cfg.depthMode = Config.DepthMode.DISABLED
-                cfg.instantPlacementMode = Config.InstantPlacementMode.DISABLED
-                cfg.cloudAnchorMode = Config.CloudAnchorMode.DISABLED
-                sess.configure(cfg)
-                pickCameraConfig(sess)
-                try {
-                    val camId = sess.cameraConfig.cameraId
-                    val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-                    renderer.sensorOrientation =
-                        cm.getCameraCharacteristics(camId).get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-                } catch (_: Exception) {
-                    renderer.sensorOrientation = 90
-                }
-                arSession = sess
-                renderer.arSession = sess
+            val session = Session(this)
+            arSession = session
+            applyFocus(session)
+            pickCameraConfig(session)
+            renderer.sensorOrientation = try {
+                val cm = getSystemService(CameraManager::class.java)
+                cm.getCameraCharacteristics(session.cameraConfig.cameraId)
+                    .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            } catch (_: Exception) {
+                90
             }
-            applyFocus(sess)
-            sess.resume()
-            renderer.arRunning = true
+            session.resume()
+            tracker?.resetFrames()
+            renderer.attachAr(session)
             state.arState = 1
-            startHands()
+            return true
         } catch (e: Exception) {
-            state.sixDof = false
-            state.handsOn = false
-            state.passthrough = false
-            state.arState = 0
-            toast("6DoF/mãos/câmera indisponíveis (${e.javaClass.simpleName}). Usando só rotação.")
+            fallBackFromAr(e.javaClass.simpleName, restart = false)
+            return false
         }
+    }
+
+    private fun fallBackFromAr(reason: String, restart: Boolean = true) {
+        closeAr()
+        arFailed = true
+        renderer.arErr = reason
+        Log.w("VRRoom", "ARCore indisponível: $reason")
+        toast("6DoF indisponível. Usando a rotação do aparelho.")
+        if (restart) updateTracking()
+    }
+
+    private fun closeAr() {
+        val session = arSession ?: return
+        arSession = null
+        renderer.detachAr()
+        state.arState = 0
+        try { session.pause() } catch (_: Exception) {}
+        tracker?.resetFrames()
+        arClosing = true
+        Thread({
+            try { session.close() } catch (e: Exception) { Log.w("VRRoom", "Fechamento do ARCore", e) }
+            runOnUiThread {
+                arClosing = false
+                updateTracking()
+            }
+        }, "vr-ar-close").start()
     }
 
     /** Mãos ficam a ~20-60 cm da câmera: precisam de foco automático. Só 6DoF: foco fixo rastreia melhor. */
@@ -1078,24 +1182,14 @@ class VrRoomActivity : Activity() {
         if (!state.handsOn) return
         var t = tracker
         if (t == null) {
-            t = HandTracker(this, state) { msg -> runOnUiThread { toast(msg) } }
+            t = HandTracker(applicationContext, state) { msg ->
+                runOnUiThread { if (resumed && vrMode) toast(msg) }
+            }
             tracker = t
             renderer.tracker = t
         }
         t.wantHands = if (state.twoHands) 2 else 1
         t.start()
-    }
-
-    private fun stopHands() {
-        tracker?.stop()
-        state.handState = 0
-    }
-
-    private fun stopAr() {
-        stopHands()
-        renderer.arRunning = false
-        state.arState = 0
-        try { arSession?.pause() } catch (_: Exception) {}
     }
 
     // =================================================================== controles ESP32 / celular (ControllerHub)
@@ -1390,8 +1484,11 @@ class VrRoomActivity : Activity() {
             lastFrameNs = frameTimeNanos
             val now = SystemClock.uptimeMillis()
 
-            @Suppress("DEPRECATION")
-            state.rotation = fixedRotation()
+            val rotation = fixedRotation()
+            if (state.rotation != rotation) {
+                state.rotation = rotation
+                updateTracking()
+            }
 
             // D-pad contínuo (janela) só quando o teclado está fechado
             if (padToMoon) { /* MODO GAMEPAD: o d-pad é do jogo, não redimensiona/afasta a tela */ }
@@ -1434,7 +1531,7 @@ class VrRoomActivity : Activity() {
 
     /** Painel de diagnóstico: mostra em que etapa o ARCore e o rastreador de mãos estão. */
     private fun refreshStatus(now: Long) {
-        if (!state.handsOn || now - lastHud < 250) return
+        if (now - lastHud < 250) return
         lastHud = now
         val ar = when (state.arState) {
             0 -> "desligado"
@@ -1449,7 +1546,8 @@ class VrRoomActivity : Activity() {
         }
         val l1 = "GL ${state.glFps} fps  |  ARCore: $ar  |  Mãos: $hs"
         var l2 = tracker?.info() ?: "tracker não iniciado"
-        if (renderer.camErr.isNotEmpty()) l2 += " | ${renderer.camErr}"
+        if (handCamera?.closing == false && cameraError.isEmpty()) l2 += " | Camera2"
+        if (cameraError.isNotEmpty()) l2 += " | $cameraError"
         if (renderer.arErr.isNotEmpty()) l2 += " | erro AR: ${renderer.arErr}"
         val sig = l1 + l2
         if (sig != hudSig) {
@@ -2148,12 +2246,17 @@ class VrRoomActivity : Activity() {
             VrUi.B_CURVE -> state.curved = !state.curved
             VrUi.B_DOF -> {
                 state.sixDof = !state.sixDof
-                if (state.sixDof) startAr() else if (!state.handsOn && !state.passthrough) { stopAr(); state.arState = 0 }
+                cameraPermissionRequested = false
+                resetCameraAttempts()
+                updateTracking()
             }
             VrUi.B_HANDS -> {
                 state.handsOn = !state.handsOn
-                stopAr()
-                startAr()
+                cameraPermissionRequested = false
+                cameraFailures = 0
+                cameraRetryAt = 0
+                cameraError = ""
+                updateTracking()
             }
             VrUi.B_HLASER -> state.handLasers = !state.handLasers
             VrUi.B_TWO -> {
@@ -2166,8 +2269,11 @@ class VrRoomActivity : Activity() {
             }
             VrUi.B_CAM -> {
                 state.passthrough = !state.passthrough
-                stopAr()
-                startAr()
+                cameraPermissionRequested = false
+                cameraFailures = 0
+                cameraRetryAt = 0
+                cameraError = ""
+                updateTracking()
             }
             VrUi.B_CENTER -> { state.recenter = true; extras?.recenter() }
             VrUi.B_EXIT -> exitVr()
