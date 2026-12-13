@@ -1,7 +1,6 @@
 package com.stormvr.app.vrroom
 
 import android.view.MotionEvent
-import kotlin.math.abs
 import kotlin.math.hypot
 
 /**
@@ -9,7 +8,7 @@ import kotlin.math.hypot
  *  - TOCAR (toque curto, sem arrastar) = CLIQUE (gatilho por um instante) onde a mira está.
  *  - SEGURAR um instante (HOLD_MS) e então ARRASTAR = move a mira, de forma RELATIVA: tirar o dedo e tocar de novo NÃO leva a mira de volta
  *    (ela continua onde parou). Arrastar antes de segurar não move nada (evita mexer sem querer).
- * yaw/pitch em graus (+ yaw = direita, + pitch = cima).
+ * Yaw completa voltas de 360° em ambos os sentidos. Pitch em graus, positivo para cima.
  */
 class FingerAim(private val yawRange: Float, private val pitchRange: Float) {
     companion object { const val HOLD_MS = 150L; const val TAP_MS = 260L; const val CLICK_MS = 120L }
@@ -31,6 +30,11 @@ class FingerAim(private val yawRange: Float, private val pitchRange: Float) {
     @Synchronized fun click(i: Int, now: Long): Boolean = now < clickUntil[i]
     @Synchronized fun dragging(i: Int): Boolean = armed[i] && pid[i] != -1
 
+    internal fun rotateBy(i: Int, horizontal: Float, vertical: Float) {
+        yaw[i] = wrapDegrees(yaw[i] + horizontal * yawRange)
+        pitch[i] = (pitch[i] - vertical * pitchRange).coerceIn(-pitchRange * 1.6f, pitchRange * 1.6f)
+    }
+
     @Synchronized fun onTouch(ev: MotionEvent, w: Float, h: Float, now: Long) {
         val slop = (w * 0.025f).coerceAtLeast(12f)
         when (ev.actionMasked) {
@@ -49,8 +53,7 @@ class FingerAim(private val yawRange: Float, private val pitchRange: Float) {
                     if (!moved[i] && now - tDown[i] >= HOLD_MS) { armed[i] = true; lx[i] = x; ly[i] = y }      // segurou o bastante: a partir daqui arrasta
                 }
                 if (armed[i]) {
-                    yaw[i] = (yaw[i] + (x - lx[i]) / (w * 0.25f) * yawRange).coerceIn(-yawRange * 1.6f, yawRange * 1.6f)
-                    pitch[i] = (pitch[i] - (y - ly[i]) / (h * 0.5f) * pitchRange).coerceIn(-pitchRange * 1.6f, pitchRange * 1.6f)
+                    rotateBy(i, (x - lx[i]) / (w * 0.25f), (y - ly[i]) / (h * 0.5f))
                     lx[i] = x; ly[i] = y
                 }
             }

@@ -157,11 +157,14 @@ class VrRoomActivity : Activity() {
 
     /** Azimute/elevação (graus) do raio do laser [i]: da mão ao ponto apontado. As barras de mover giram a tela/teclado pelo MESMO ângulo. */
     private fun rayAngles(i: Int, out: FloatArray) {
-        val dx = state.hitX[i] - state.rox[i]; val dy = state.hitY[i] - state.roy[i]; val dz = state.hitZ[i] - state.roz[i]
+        val direction = state.aimDirection[i]
+        val directed = state.directedAim[i]
+        val dx = if (directed) direction[0] else state.hitX[i] - state.rox[i]
+        val dy = if (directed) direction[1] else state.hitY[i] - state.roy[i]
+        val dz = if (directed) direction[2] else state.hitZ[i] - state.roz[i]
         out[0] = Math.toDegrees(atan2(dx.toDouble(), dy.toDouble())).toFloat()
         out[1] = Math.toDegrees(atan2(dz.toDouble(), hypot(dx, dy).toDouble())).toFloat()
     }
-    private fun wrap180(a: Float): Float { var x = (a + 540f) % 360f; if (x < 0) x += 360f; return x - 180f }
     private var downTime = 0L
     private var lastMx = -1f
     private var lastMy = -1f
@@ -1201,7 +1204,6 @@ class VrRoomActivity : Activity() {
     private var hubScrollNext = 0L
     private var hubRecenterSeen = false
     private var mcastLock: WifiManager.MulticastLock? = null
-    private val hubHit = FloatArray(2)
     private var gazeOn = false
     private var dwellKey = -1
     private var dwellStart = 0L
@@ -1347,10 +1349,7 @@ class VrRoomActivity : Activity() {
             s.laserHand[i] = false
             s.lox[i] = ox; s.loy[i] = oy; s.loz[i] = oz
             s.rox[i] = ox; s.roy[i] = oy; s.roz[i] = oz
-            if (s.intersectSurface(ox, oy, oz, dx, dy, dz, hubHit)) {
-                s.ax[i] = hubHit[0].coerceIn(-7f, 7f)
-                s.az[i] = hubHit[1].coerceIn(-3f, 3.6f)
-            }
+            s.setAimDirection(i, dx, dy, dz)
             if (tvApp == TvApp.SABER) tvSaber?.setSaber(i, dx, dy, dz, true)
             s.pressed[i] = s.pressed[i] || fAim.click(i, now)                  // toque curto = gatilho
         }
@@ -1373,9 +1372,7 @@ class VrRoomActivity : Activity() {
                 hubYaw0[i] = c.yaw
                 toast("Controle " + (if (i == 0) "esquerdo" else "direito") + " conectado (" + c.source + ")")
             }
-            var yaw = c.yaw - hubYaw0[i]
-            while (yaw > 180f) yaw -= 360f
-            while (yaw < -180f) yaw += 360f
+            var yaw = wrapDegrees(c.yaw - hubYaw0[i])
             var pitch = c.pitch
             if (hubInvYaw) yaw = -yaw
             if (hubInvPitch) pitch = -pitch
@@ -1385,14 +1382,12 @@ class VrRoomActivity : Activity() {
                 val dtS = ((now - hubLastMs).coerceIn(1L, 50L)) / 1000f
                 if (!hubSInit[i]) { hubSY[i] = yaw; hubSP[i] = pitch; hubSInit[i] = true }
                 else {
-                    var ey = yaw - hubSY[i]
-                    while (ey > 180f) ey -= 360f
-                    while (ey < -180f) ey += 360f
+                    val ey = wrapDegrees(yaw - hubSY[i])
                     val ep = pitch - hubSP[i]
                     val err = kotlin.math.sqrt(ey * ey + ep * ep)
                     val tau = 0.05f / (1f + err / 6f)
                     val al = 1f - kotlin.math.exp(-dtS / tau)
-                    hubSY[i] += ey * al
+                    hubSY[i] = wrapDegrees(hubSY[i] + ey * al)
                     hubSP[i] += ep * al
                 }
                 yaw = hubSY[i]; pitch = hubSP[i]
@@ -1409,10 +1404,7 @@ class VrRoomActivity : Activity() {
             s.laserHand[i] = false
             s.lox[i] = ox; s.loy[i] = oy; s.loz[i] = oz
             s.rox[i] = ox; s.roy[i] = oy; s.roz[i] = oz
-            if (s.intersectSurface(ox, oy, oz, dx, dy, dz, hubHit)) {
-                s.ax[i] = hubHit[0].coerceIn(-7f, 7f)
-                s.az[i] = hubHit[1].coerceIn(-3f, 3.6f)
-            }
+            s.setAimDirection(i, dx, dy, dz)
             val b = c.buttons
             val trig = (b and (ControllerUdp.BTN_TRIGGER or ControllerUdp.BTN_R2)) != 0
             s.pressed[i] = s.pressed[i] || trig
@@ -1460,10 +1452,7 @@ class VrRoomActivity : Activity() {
         s.laserHand[1] = false
         s.lox[1] = ox; s.loy[1] = oy + 0.05f; s.loz[1] = oz - 0.12f
         s.rox[1] = ox; s.roy[1] = oy; s.roz[1] = oz
-        if (s.intersectSurface(ox, oy, oz, g[0], g[1], g[2], hubHit)) {
-            s.ax[1] = hubHit[0].coerceIn(-7f, 7f)
-            s.az[1] = hubHit[1].coerceIn(-3f, 3.6f)
-        }
+        s.setAimDirection(1, g[0], g[1], g[2])
     }
 
     private fun updateDwell(now: Long) {
@@ -1666,6 +1655,7 @@ class VrRoomActivity : Activity() {
         val s = state
         for (i in 0..1) {
             s.laserHand[i] = false
+            s.directedAim[i] = false
             s.ballOn[i] = false
             val ox = s.headX + (if (i == 0) -0.28f else 0.28f)
             val oy = s.headY + 0.45f
@@ -1860,37 +1850,20 @@ class VrRoomActivity : Activity() {
         val ox = s.rox[i]
         val oy = s.roy[i]
         val oz = s.roz[i]
+        val directed = s.directedAim[i]
+        val onSurface = !directed || s.intersectAim(i, hitTmp)
+        if (directed && onSurface) {
+            s.ax[i] = hitTmp[0]
+            s.az[i] = hitTmp[1]
+        }
         val sA = s.ax[i]
         val zA = s.az[i]
-        s.surfPoint(sA, zA, 0f, pt)          // ponto de mira na superfície da janela
         var kind = Hit.NONE
         var idx = -1
-        var t = 1f
 
-        // 1) teclado (plano flutuante; acompanha a órbita escolhida com a barra dele)
-        if (s.kbVisible) {
-            val g = s.kb; val kr = s.kbRot
-            val nx = -kr[1]; val ny = -kr[4]; val nz = -kr[7]                       // normal do teclado (aponta para o usuário)
-            val dx = pt[0] - ox; val dy = pt[1] - oy; val dz = pt[2] - oz
-            val den = dx * nx + dy * ny + dz * nz
-            if (abs(den) > 1e-4f) {
-                val tt = ((g.cx - ox) * nx + (g.cy - oy) * ny + (g.cz - oz) * nz) / den
-                if (tt > 0f && tt < 1f) {
-                    val rx = ox + tt * dx - g.cx; val ry = oy + tt * dy - g.cy; val rz = oz + tt * dz - g.cz
-                    val u = (rx * kr[0] + ry * kr[3] + rz * kr[6]) / g.w + 0.5f
-                    val v = 0.5f - (rx * kr[2] + ry * kr[5] + rz * kr[8]) / g.h
-                    if (u in 0f..1f && v in 0f..1f) {
-                        if (ui.inKbBar(u, v)) kind = Hit.KBBAR else { kind = Hit.KB; idx = ui.keyAt(u, v) }
-                        t = tt
-                    }
-                }
-            }
-        }
-
-        // 2) itens sobre a superfície da janela (coordenadas s/z)
-        if (kind == Hit.NONE) {
+        if (onSurface) {
             val hs = s.handle() * 0.9f
-            if (!s.screenHidden) for (c in 0..3) {                // cantos de redimensionar (aparecem quando você aponta para a tela)
+            if (!s.screenHidden) for (c in 0..3) {
                 if (abs(sA - s.cornerS(c)) < hs && abs(zA - s.cornerZ(c)) < hs) {
                     kind = Hit.CORNER; idx = c; break
                 }
@@ -1904,12 +1877,43 @@ class VrRoomActivity : Activity() {
             if (kind == Hit.NONE && !s.screenHidden && inRect(s.win, sA, zA)) kind = Hit.WIN
         }
 
+        if (!directed || kind != Hit.NONE) {
+            s.surfPoint(sA, zA, 0f, pt)
+        } else {
+            val ray = s.aimDirection[i]
+            pt[0] = ox + ray[0] * 20f
+            pt[1] = oy + ray[1] * 20f
+            pt[2] = oz + ray[2] * 20f
+        }
+
+        // O teclado pode estar em qualquer direção. Um alvo na tela o encobre se estiver mais perto.
+        var t = 1f
+        if (s.kbVisible) {
+            val g = s.kb; val kr = s.kbRot
+            val nx = -kr[1]; val ny = -kr[4]; val nz = -kr[7]
+            val dx = pt[0] - ox; val dy = pt[1] - oy; val dz = pt[2] - oz
+            val den = dx * nx + dy * ny + dz * nz
+            if (abs(den) > 1e-4f) {
+                val tt = ((g.cx - ox) * nx + (g.cy - oy) * ny + (g.cz - oz) * nz) / den
+                if (tt > 0f && tt < 1f) {
+                    val rx = ox + tt * dx - g.cx; val ry = oy + tt * dy - g.cy; val rz = oz + tt * dz - g.cz
+                    val u = (rx * kr[0] + ry * kr[3] + rz * kr[6]) / g.w + 0.5f
+                    val v = 0.5f - (rx * kr[2] + ry * kr[5] + rz * kr[8]) / g.h
+                    if (u in 0f..1f && v in 0f..1f) {
+                        if (ui.inKbBar(u, v)) { kind = Hit.KBBAR; idx = -1 }
+                        else { kind = Hit.KB; idx = ui.keyAt(u, v) }
+                        t = tt
+                    }
+                }
+            }
+        }
+
         if (kind == Hit.KB || kind == Hit.KBBAR) {
             s.hitX[i] = ox + t * (pt[0] - ox)
             s.hitY[i] = oy + t * (pt[1] - oy)
             s.hitZ[i] = oz + t * (pt[2] - oz)
         } else {
-            s.surfPoint(sA, zA, 0.012f, pt)
+            if (!directed || kind != Hit.NONE) s.surfPoint(sA, zA, 0.012f, pt)
             s.hitX[i] = pt[0]
             s.hitY[i] = pt[1]
             s.hitZ[i] = pt[2]
@@ -1973,12 +1977,12 @@ class VrRoomActivity : Activity() {
                     (dStartW[i] + 2f * dSide[i] * (state.ax[i] - dStartAx[i])).coerceIn(1.2f, 7.5f)
                 D_MOVE -> {
                     rayAngles(i, rayTmp)
-                    state.scrAz = wrap180(dOrb0[i][0] + wrap180(rayTmp[0] - dRay0[i][0]))
+                    state.scrAz = wrapDegrees(dOrb0[i][0] + wrapDegrees(rayTmp[0] - dRay0[i][0]))
                     state.scrEl = (dOrb0[i][1] + (rayTmp[1] - dRay0[i][1])).coerceIn(-60f, 60f)
                 }
                 D_KBMOVE -> {
                     rayAngles(i, rayTmp)
-                    state.kbAz = (dOrb0[i][0] + wrap180(rayTmp[0] - dRay0[i][0])).coerceIn(-80f, 80f)
+                    state.kbAz = (dOrb0[i][0] + wrapDegrees(rayTmp[0] - dRay0[i][0])).coerceIn(-80f, 80f)
                     state.kbEl = (dOrb0[i][1] + (rayTmp[1] - dRay0[i][1])).coerceIn(-45f, 45f)
                     state.updateGeom()
                 }

@@ -1509,11 +1509,12 @@ class VrRenderer(
 
             if (!st.laserHand[i]) {
                 val dx = tx - ox; val dy = ty - oy; val dz = tz - oz
-                val l = sqrt(dx * dx + dy * dy + dz * dz)
+                val l = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-4f)
                 drawBeam(ox - dx / l * 0.18f, oy - dy / l * 0.18f, oz - dz / l * 0.18f,
                     ox, oy, oz, 0.03f, cWand)
             }
 
+            if (st.directedAim[i] && st.hoverKind[i] == Hit.NONE) continue
             val ds = if (st.laserHand[i]) (if (pressed) 0.05f else 0.03f) else (if (pressed) 0.07f else 0.045f)
             if (st.hoverKind[i] == Hit.KB || st.hoverKind[i] == Hit.KBBAR) {
                 // ponto sobre o teclado (plano, acompanha a órbita do teclado)
