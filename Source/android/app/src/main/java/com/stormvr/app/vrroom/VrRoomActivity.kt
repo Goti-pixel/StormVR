@@ -116,6 +116,10 @@ class VrRoomActivity : Activity() {
     private var installRequested = false
     private var resumed = false
     private var cameraPermissionRequested = false
+    private var bluetoothPermissionRequested = false
+    private var permissionPending = false
+    private var arInstallPending = false
+    private var hubActive = false
     private var arFailed = false
     private var arClosing = false
     private var handCamera: HandCamera? = null
@@ -320,27 +324,34 @@ class VrRoomActivity : Activity() {
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
         super.onRequestPermissionsResult(code, perms, res)
+        if (code != 77 && code != 78) return
+        permissionPending = false
         if (code == 77) {
-            if (res.isNotEmpty() && res[0] == PackageManager.PERMISSION_GRANTED) {
-                updateTracking()
-            } else {
+            if (res.isEmpty()) {
+                cameraPermissionRequested = false
+            } else if (res[0] != PackageManager.PERMISSION_GRANTED) {
                 cameraError = "Permissão da câmera negada"
                 toast("Permita o uso da câmera para ativar mãos, passthrough ou 6DoF.")
             }
-        } else if (code == 78) {
-            if (vrMode && BleController.hasPermission(this)) BleController.start(applicationContext)
-            else if (!BleController.hasPermission(this)) toast("Sem permissão de Bluetooth: os controles ESP32 só funcionam por Wi-Fi.")
+        } else if (hubActive && BleController.hasPermission(this)) {
+            BleController.start(applicationContext)
+        } else if (!BleController.hasPermission(this)) {
+            toast("Sem permissão de Bluetooth: os controles ESP32 só funcionam por Wi-Fi.")
         }
+        updateTracking()
+        requestBluetoothPermission()
     }
 
     override fun onResume() {
         super.onResume()
         resumed = true
+        arInstallPending = false
         resetCameraAttempts()
         glView.onResume()
         if (vrMode) {
             renderer.startSensors()
             updateTracking()
+            requestBluetoothPermission()
             lastFrameNs = 0L
             Choreographer.getInstance().postFrameCallback(frameCb)
         }
@@ -958,6 +969,7 @@ class VrRoomActivity : Activity() {
         if (currentUrl.isEmpty()) currentUrl = homeUrl
         vrMode = true
         cameraPermissionRequested = false
+        bluetoothPermissionRequested = false
         resetCameraAttempts()
         applyExtras(); extras?.recenter()
         startPanel.visibility = View.GONE
@@ -974,6 +986,7 @@ class VrRoomActivity : Activity() {
             updateTracking()
             if (com.stormvr.app.Prefs(this).btForward) startHub()      // controles Bluetooth -> PC mesmo sem a sala
         }                                                  // tela cheia comum = só a página com toque direto
+        requestBluetoothPermission()
         startPcLink()
         lastFrameNs = 0L
         Choreographer.getInstance().postFrameCallback(frameCb)
@@ -1027,8 +1040,9 @@ class VrRoomActivity : Activity() {
             closeAr()
             handCamera?.stop()
             tracker?.stop()
-            if (!cameraPermissionRequested) {
+            if (!cameraPermissionRequested && !permissionPending) {
                 cameraPermissionRequested = true
+                permissionPending = true
                 requestPermissions(arrayOf(Manifest.permission.CAMERA), 77)
             }
             return
@@ -1043,7 +1057,7 @@ class VrRoomActivity : Activity() {
                 return // aguarda onClosed para abrir a mesma câmera no ARCore
             }
             if (startAr()) return
-            if (!resumed || arClosing) return
+            if (!resumed || arClosing || arInstallPending) return
         } else {
             closeAr()
             if (arClosing) return
@@ -1089,6 +1103,7 @@ class VrRoomActivity : Activity() {
             val status = ArCoreApk.getInstance().requestInstall(this, !installRequested)
             if (status == ArCoreApk.InstallStatus.INSTALL_REQUESTED) {
                 installRequested = true
+                arInstallPending = true
                 arFailed = true // o próximo onResume reavalia a instalação
                 return false
             }
@@ -1283,12 +1298,21 @@ class VrRoomActivity : Activity() {
             if (mcastLock == null) mcastLock = wm.createMulticastLock("stormvr-sala").apply { setReferenceCounted(false) }
             mcastLock?.acquire()
         } catch (_: Exception) {}
-        if (!BleController.hasPermission(this)) requestPermissions(BleController.permissionsNeeded(), 78)
+        hubActive = true
         ControllerHub.start(this)
         for (i in 0..1) { hubHave[i] = false; hubPrevBtn[i] = 0 }
     }
 
+    private fun requestBluetoothPermission() {
+        if (!resumed || !hubActive || permissionPending || arInstallPending ||
+            bluetoothPermissionRequested || BleController.hasPermission(this)) return
+        bluetoothPermissionRequested = true
+        permissionPending = true
+        requestPermissions(BleController.permissionsNeeded(), 78)
+    }
+
     private fun stopHub() {
+        hubActive = false
         ControllerHub.stop()
         try { mcastLock?.release() } catch (_: Exception) {}
     }

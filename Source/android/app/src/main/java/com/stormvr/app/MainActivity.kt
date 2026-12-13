@@ -124,7 +124,7 @@ class MainActivity : Activity() {
         fun style(b: Button, on: Boolean) { b.background = Ui.round(if (on) Ui.ACCENT else Ui.CARD2, 14, this) }
         style(btn3, !six); style(btn6, six)
         btn3.text = (if (!six) "● " else "") + "3DoF"; btn6.text = (if (six) "● " else "") + "6DoF"
-        tvHint.text = if (six) "6DoF: posição + rotação + mãos pela câmera (ARCore). O app precisa ficar na tela, aberto e com a tela ligada."
+        tvHint.text = if (six) "6DoF: posição pelo ARCore e rotação pelos sensores. As mãos usam a câmera e funcionam mesmo sem ARCore. Mantenha o app na tela."
                       else "3DoF: só rotação pelo giroscópio. Funciona em segundo plano e com a tela apagada (notificação “StormVR”)."
         btnStart.text = if (six) "Abrir rastreamento 6DoF" else if (PoseService.State.running) "Parar rastreamento 3DoF" else "Iniciar rastreamento 3DoF"
     }

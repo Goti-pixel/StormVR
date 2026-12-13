@@ -18,7 +18,7 @@ class Prefs(context: Context) {
         get() = p.getInt("orient", 0).let { if (it == 0) 2 else it.coerceIn(1, 2) }   // 1 = topo do celular à ESQUERDA (ROTATION_90), 2 = topo à DIREITA (ROTATION_270). Sem automático.
         set(v) { p.edit().putInt("orient", v).apply() }
     /** Reenviar ao PC os controles Bluetooth (ESP32) conectados a este celular. */
-    /** false = 3DoF (so giroscopio; funciona em segundo plano) / true = 6DoF (camera + ARCore + maos; so com o app na tela). */
+    /** Ativa a posição pelo ARCore. O rastreamento de mãos na Sala VR tem configuração própria. */
     var sixDof: Boolean
         get() = p.getBoolean("sixdof", false)
         set(v) { p.edit().putBoolean("sixdof", v).apply() }
