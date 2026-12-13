@@ -1019,7 +1019,7 @@ class VrRenderer(
             dsy = (dx * s + dy * c).coerceIn(-1.6f, 1.9f)
             dsz = dz.coerceIn(-0.9f, 0.9f)
         }
-        if (!st.sixDof && st.extrasActive) {             // 3DoF + extras: inclinou a cabeça = vai para o lado; barômetro = agachou
+        if (st.arState == 0 && st.extrasActive) {             // 3DoF + extras: inclinou a cabeça = vai para o lado; barômetro = agachou
             val gx = st.gaze[0]; val gy = st.gaze[1]; val gn = kotlin.math.sqrt(gx * gx + gy * gy)
             if (gn > 0.25f) { dsx += st.extraLean * gy / gn; dsy += -st.extraLean * gx / gn }
             dsz += st.extraDrop

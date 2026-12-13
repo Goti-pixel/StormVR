@@ -1339,7 +1339,7 @@ class VrRoomActivity : Activity() {
         state.freezeHead = saberFixedPref && tvApp == TvApp.SABER && !state.fullscreen      // StormSaber de cabeça fixa (opção; padrão desligada)
         if (tvApp == TvApp.SABER) tvSaber?.setBody(state.headX, state.headZ)               // lado/altura da cabeça: desviar das paredes
         val ex = extras ?: return
-        if (!ex.active || state.sixDof) { if (state.extraLean != 0f || state.extraDrop != 0f) { state.extraLean = 0f; state.extraDrop = 0f }; return }
+        if (!ex.active || state.arState != 0) { if (state.extraLean != 0f || state.extraDrop != 0f) { state.extraLean = 0f; state.extraDrop = 0f }; return }
         synchronized(state.poseLock) { for (k in 0..3) exQ[k] = state.headQ[k] }
         ex.updateLean(exQ)
         state.extraLean = if (ex.leanOn) ex.lean else 0f
