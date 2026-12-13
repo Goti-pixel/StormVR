@@ -114,6 +114,22 @@ class VrRoomActivity : Activity() {
     // 6DoF (ARCore)
     private var arSession: Session? = null
     private var installRequested = false
+    private var resumed = false
+    private var cameraPermissionRequested = false
+    private var bluetoothPermissionRequested = false
+    private var permissionPending = false
+    private var arInstallPending = false
+    private var hubActive = false
+    private var arFailed = false
+    private var arClosing = false
+    private var handCamera: HandCamera? = null
+    private var cameraTexture: android.graphics.SurfaceTexture? = null
+    private var cameraRotation = -1
+    private var cameraHands = false
+    private var cameraFailures = 0
+    private var cameraRetryAt = 0L
+    private var cameraError = ""
+    private val retryCamera = Runnable { updateTracking() }
 
     // gamepad
     private var axL2 = 0f
@@ -145,11 +161,14 @@ class VrRoomActivity : Activity() {
 
     /** Azimute/elevação (graus) do raio do laser [i]: da mão ao ponto apontado. As barras de mover giram a tela/teclado pelo MESMO ângulo. */
     private fun rayAngles(i: Int, out: FloatArray) {
-        val dx = state.hitX[i] - state.rox[i]; val dy = state.hitY[i] - state.roy[i]; val dz = state.hitZ[i] - state.roz[i]
+        val direction = state.aimDirection[i]
+        val directed = state.directedAim[i]
+        val dx = if (directed) direction[0] else state.hitX[i] - state.rox[i]
+        val dy = if (directed) direction[1] else state.hitY[i] - state.roy[i]
+        val dz = if (directed) direction[2] else state.hitZ[i] - state.roz[i]
         out[0] = Math.toDegrees(atan2(dx.toDouble(), dy.toDouble())).toFloat()
         out[1] = Math.toDegrees(atan2(dz.toDouble(), hypot(dx, dy).toDouble())).toFloat()
     }
-    private fun wrap180(a: Float): Float { var x = (a + 540f) % 360f; if (x < 0) x += 360f; return x - 180f }
     private var downTime = 0L
     private var lastMx = -1f
     private var lastMy = -1f
@@ -264,6 +283,9 @@ class VrRoomActivity : Activity() {
 
         loadPrefs()
         renderer = VrRenderer(this, state, ui) { s -> runOnUiThread { onTexSurface(s) } }
+        renderer.onArFailure = { session, reason ->
+            runOnUiThread { if (arSession === session) fallBackFromAr(reason) }
+        }
         glView = GLSurfaceView(this).apply {
             setOnTouchListener { _, ev -> if (vrMode && state.fullscreen) { forwardFullscreenTouch(ev); true } else if (vrMode && fingerCtl) { fingerTouch(ev); true } else false }
             setEGLContextClientVersion(2)
@@ -298,33 +320,38 @@ class VrRoomActivity : Activity() {
             state.pcMode = true
             glView.post { enterVr(true) }
         }
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.CAMERA), 77)
-        }
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
         super.onRequestPermissionsResult(code, perms, res)
+        if (code != 77 && code != 78) return
+        permissionPending = false
         if (code == 77) {
-            if (res.isNotEmpty() && res[0] == PackageManager.PERMISSION_GRANTED) {
-                if (vrMode) startAr()
-            } else {
-                state.sixDof = false
-                state.handsOn = false
-                toast("Sem permissão da câmera: 6DoF e mãos desativados (só rotação).")
+            if (res.isEmpty()) {
+                cameraPermissionRequested = false
+            } else if (res[0] != PackageManager.PERMISSION_GRANTED) {
+                cameraError = "Permissão da câmera negada"
+                toast("Permita o uso da câmera para ativar mãos, passthrough ou 6DoF.")
             }
-        } else if (code == 78) {
-            if (vrMode && BleController.hasPermission(this)) BleController.start(applicationContext)
-            else if (!BleController.hasPermission(this)) toast("Sem permissão de Bluetooth: os controles ESP32 só funcionam por Wi-Fi.")
+        } else if (hubActive && BleController.hasPermission(this)) {
+            BleController.start(applicationContext)
+        } else if (!BleController.hasPermission(this)) {
+            toast("Sem permissão de Bluetooth: os controles ESP32 só funcionam por Wi-Fi.")
         }
+        updateTracking()
+        requestBluetoothPermission()
     }
 
     override fun onResume() {
         super.onResume()
+        resumed = true
+        arInstallPending = false
+        resetCameraAttempts()
         glView.onResume()
         if (vrMode) {
             renderer.startSensors()
-            startAr()
+            updateTracking()
+            requestBluetoothPermission()
             lastFrameNs = 0L
             Choreographer.getInstance().postFrameCallback(frameCb)
         }
@@ -332,7 +359,8 @@ class VrRoomActivity : Activity() {
 
     override fun onPause() {
         Choreographer.getInstance().removeFrameCallback(frameCb)
-        stopAr()
+        resumed = false
+        updateTracking()
         renderer.stopSensors()
         try { vd?.surface = null } catch (_: Exception) {}
         glView.onPause()
@@ -342,12 +370,11 @@ class VrRoomActivity : Activity() {
     override fun onDestroy() {
         stopPcLink()
         stopHub()
-        stopAr()
+        resumed = false
+        updateTracking()
         tracker = null
         renderer.tracker = null
-        try { arSession?.close() } catch (_: Exception) {}
-        arSession = null
-        renderer.arSession = null
+        renderer.releaseCameraPreview()
         teardownBrowser()
         try { appLauncher?.release() } catch (_: Exception) {}
         appLauncher = null
@@ -778,7 +805,8 @@ class VrRoomActivity : Activity() {
     // =================================================================== navegador em display virtual
     private fun onTexSurface(s: Surface?) {
         texSurface = s
-        if (s == null) return
+        updateTracking()
+        if (s == null || isDestroyed || isFinishing) return
         val src = screenSource
         if (src != null) { src.attach(s, VrState.TEX_W, VrState.TEX_H); return }
         val dpi = dpiFor()
@@ -940,6 +968,9 @@ class VrRoomActivity : Activity() {
         homeUrl = normalizeUrl(urlField.text.toString())
         if (currentUrl.isEmpty()) currentUrl = homeUrl
         vrMode = true
+        cameraPermissionRequested = false
+        bluetoothPermissionRequested = false
+        resetCameraAttempts()
         applyExtras(); extras?.recenter()
         startPanel.visibility = View.GONE
         glView.visibility = View.VISIBLE
@@ -949,12 +980,13 @@ class VrRoomActivity : Activity() {
         if (!fullscreen) {
             startHub()
             renderer.startSensors()
-            startAr()
+            updateTracking()
         } else if (state.pcMode) {                         // tela cheia + modo PC: só cabeça e mãos (sem controles na tela)
             renderer.startSensors()
-            startAr()
+            updateTracking()
             if (com.stormvr.app.Prefs(this).btForward) startHub()      // controles Bluetooth -> PC mesmo sem a sala
         }                                                  // tela cheia comum = só a página com toque direto
+        requestBluetoothPermission()
         startPcLink()
         lastFrameNs = 0L
         Choreographer.getInstance().postFrameCallback(frameCb)
@@ -967,7 +999,7 @@ class VrRoomActivity : Activity() {
         stopPcLink()
         state.fullscreen = false
         val diag = tracker?.info()
-        stopAr()
+        updateTracking()
         diagLabel.text = if (diag != null) "Último diagnóstico das mãos: $diag" else ""
         Log.i("VRRoom", "diag mãos: $diag")
         Choreographer.getInstance().removeFrameCallback(frameCb)
@@ -983,54 +1015,144 @@ class VrRoomActivity : Activity() {
     }
 
     // =================================================================== 6DoF (ARCore)
-    private fun startAr() {
-        if (!state.sixDof && !state.handsOn && !state.passthrough) { state.arState = 0; return }
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.CAMERA), 77)
+    private fun resetCameraAttempts() {
+        arFailed = false
+        cameraFailures = 0
+        cameraRetryAt = 0
+        cameraError = ""
+        renderer.arErr = ""
+        glView.removeCallbacks(retryCamera)
+    }
+
+    private fun updateTracking() {
+        val active = resumed && vrMode && (!state.fullscreen || state.pcMode)
+        val wantsHands = active && state.handsOn
+        val wantsPreview = active && state.passthrough
+        val wantsAr = active && state.sixDof
+        if (!wantsHands && !wantsPreview && !wantsAr) {
+            glView.removeCallbacks(retryCamera)
+            closeAr()
+            handCamera?.stop()
+            tracker?.stop()
             return
         }
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            closeAr()
+            handCamera?.stop()
+            tracker?.stop()
+            if (!cameraPermissionRequested && !permissionPending) {
+                cameraPermissionRequested = true
+                permissionPending = true
+                requestPermissions(arrayOf(Manifest.permission.CAMERA), 77)
+            }
+            return
+        }
+        if (wantsHands) startHands() else tracker?.stop()
+        if (arClosing) return
+
+        if (wantsAr && !arFailed) {
+            if (arSession != null) return
+            handCamera?.let {
+                it.stop()
+                return // aguarda onClosed para abrir a mesma câmera no ARCore
+            }
+            if (startAr()) return
+            if (!resumed || arClosing || arInstallPending) return
+        } else {
+            closeAr()
+            if (arClosing) return
+        }
+
+        val texture = if (wantsPreview) renderer.previewTexture else null
+        handCamera?.let {
+            if (cameraTexture !== texture || cameraRotation != state.rotation || cameraHands != wantsHands) it.stop()
+            return
+        }
+        if (!(wantsHands || texture != null) || cameraFailures >= 2 || SystemClock.uptimeMillis() < cameraRetryAt) return
+        cameraTexture = texture
+        cameraRotation = state.rotation
+        cameraHands = wantsHands
+        tracker?.resetFrames()
+        val camera = HandCamera(
+            this, cameraRotation, texture, wantsHands, renderer::submitCameraImage,
+            onStarted = { cameraError = "" },
+            onError = { message ->
+                cameraError = message
+                Log.w("VRRoom", message)
+                if (++cameraFailures < 2) {
+                    cameraRetryAt = SystemClock.uptimeMillis() + 750L
+                    glView.postDelayed(retryCamera, 750L)
+                } else {
+                    toast("Câmera indisponível. Verifique a permissão ou outro app usando a câmera.")
+                }
+            },
+            onClosed = {
+                handCamera = null
+                renderer.handCamera = null
+                tracker?.resetFrames()
+                updateTracking()
+            }
+        )
+        handCamera = camera
+        renderer.handCamera = camera
+        camera.start()
+    }
+
+    private fun startAr(): Boolean {
         try {
             val status = ArCoreApk.getInstance().requestInstall(this, !installRequested)
             if (status == ArCoreApk.InstallStatus.INSTALL_REQUESTED) {
                 installRequested = true
-                return
+                arInstallPending = true
+                arFailed = true // o próximo onResume reavalia a instalação
+                return false
             }
-            var sess = arSession
-            if (sess == null) {
-                sess = Session(this)
-                val cfg = Config(sess)
-                // só o necessário para o rastreamento de movimento: menos CPU = menos latência
-                cfg.updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
-                cfg.planeFindingMode = Config.PlaneFindingMode.DISABLED
-                cfg.lightEstimationMode = Config.LightEstimationMode.DISABLED
-                cfg.depthMode = Config.DepthMode.DISABLED
-                cfg.instantPlacementMode = Config.InstantPlacementMode.DISABLED
-                cfg.cloudAnchorMode = Config.CloudAnchorMode.DISABLED
-                sess.configure(cfg)
-                pickCameraConfig(sess)
-                try {
-                    val camId = sess.cameraConfig.cameraId
-                    val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-                    renderer.sensorOrientation =
-                        cm.getCameraCharacteristics(camId).get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-                } catch (_: Exception) {
-                    renderer.sensorOrientation = 90
-                }
-                arSession = sess
-                renderer.arSession = sess
+            val session = Session(this)
+            arSession = session
+            applyFocus(session)
+            pickCameraConfig(session)
+            renderer.sensorOrientation = try {
+                val cm = getSystemService(CameraManager::class.java)
+                cm.getCameraCharacteristics(session.cameraConfig.cameraId)
+                    .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            } catch (_: Exception) {
+                90
             }
-            applyFocus(sess)
-            sess.resume()
-            renderer.arRunning = true
+            session.resume()
+            tracker?.resetFrames()
+            renderer.attachAr(session)
             state.arState = 1
-            startHands()
+            return true
         } catch (e: Exception) {
-            state.sixDof = false
-            state.handsOn = false
-            state.passthrough = false
-            state.arState = 0
-            toast("6DoF/mãos/câmera indisponíveis (${e.javaClass.simpleName}). Usando só rotação.")
+            fallBackFromAr(e.javaClass.simpleName, restart = false)
+            return false
         }
+    }
+
+    private fun fallBackFromAr(reason: String, restart: Boolean = true) {
+        closeAr()
+        arFailed = true
+        renderer.arErr = reason
+        Log.w("VRRoom", "ARCore indisponível: $reason")
+        toast("6DoF indisponível. Usando a rotação do aparelho.")
+        if (restart) updateTracking()
+    }
+
+    private fun closeAr() {
+        val session = arSession ?: return
+        arSession = null
+        renderer.detachAr()
+        state.arState = 0
+        try { session.pause() } catch (_: Exception) {}
+        tracker?.resetFrames()
+        arClosing = true
+        Thread({
+            try { session.close() } catch (e: Exception) { Log.w("VRRoom", "Fechamento do ARCore", e) }
+            runOnUiThread {
+                arClosing = false
+                updateTracking()
+            }
+        }, "vr-ar-close").start()
     }
 
     /** Mãos ficam a ~20-60 cm da câmera: precisam de foco automático. Só 6DoF: foco fixo rastreia melhor. */
@@ -1078,24 +1200,14 @@ class VrRoomActivity : Activity() {
         if (!state.handsOn) return
         var t = tracker
         if (t == null) {
-            t = HandTracker(this, state) { msg -> runOnUiThread { toast(msg) } }
+            t = HandTracker(applicationContext, state) { msg ->
+                runOnUiThread { if (resumed && vrMode) toast(msg) }
+            }
             tracker = t
             renderer.tracker = t
         }
         t.wantHands = if (state.twoHands) 2 else 1
         t.start()
-    }
-
-    private fun stopHands() {
-        tracker?.stop()
-        state.handState = 0
-    }
-
-    private fun stopAr() {
-        stopHands()
-        renderer.arRunning = false
-        state.arState = 0
-        try { arSession?.pause() } catch (_: Exception) {}
     }
 
     // =================================================================== controles ESP32 / celular (ControllerHub)
@@ -1107,7 +1219,6 @@ class VrRoomActivity : Activity() {
     private var hubScrollNext = 0L
     private var hubRecenterSeen = false
     private var mcastLock: WifiManager.MulticastLock? = null
-    private val hubHit = FloatArray(2)
     private var gazeOn = false
     private var dwellKey = -1
     private var dwellStart = 0L
@@ -1187,12 +1298,21 @@ class VrRoomActivity : Activity() {
             if (mcastLock == null) mcastLock = wm.createMulticastLock("stormvr-sala").apply { setReferenceCounted(false) }
             mcastLock?.acquire()
         } catch (_: Exception) {}
-        if (!BleController.hasPermission(this)) requestPermissions(BleController.permissionsNeeded(), 78)
+        hubActive = true
         ControllerHub.start(this)
         for (i in 0..1) { hubHave[i] = false; hubPrevBtn[i] = 0 }
     }
 
+    private fun requestBluetoothPermission() {
+        if (!resumed || !hubActive || permissionPending || arInstallPending ||
+            bluetoothPermissionRequested || BleController.hasPermission(this)) return
+        bluetoothPermissionRequested = true
+        permissionPending = true
+        requestPermissions(BleController.permissionsNeeded(), 78)
+    }
+
     private fun stopHub() {
+        hubActive = false
         ControllerHub.stop()
         try { mcastLock?.release() } catch (_: Exception) {}
     }
@@ -1219,7 +1339,7 @@ class VrRoomActivity : Activity() {
         state.freezeHead = saberFixedPref && tvApp == TvApp.SABER && !state.fullscreen      // StormSaber de cabeça fixa (opção; padrão desligada)
         if (tvApp == TvApp.SABER) tvSaber?.setBody(state.headX, state.headZ)               // lado/altura da cabeça: desviar das paredes
         val ex = extras ?: return
-        if (!ex.active || state.sixDof) { if (state.extraLean != 0f || state.extraDrop != 0f) { state.extraLean = 0f; state.extraDrop = 0f }; return }
+        if (!ex.active || state.arState != 0) { if (state.extraLean != 0f || state.extraDrop != 0f) { state.extraLean = 0f; state.extraDrop = 0f }; return }
         synchronized(state.poseLock) { for (k in 0..3) exQ[k] = state.headQ[k] }
         ex.updateLean(exQ)
         state.extraLean = if (ex.leanOn) ex.lean else 0f
@@ -1253,10 +1373,7 @@ class VrRoomActivity : Activity() {
             s.laserHand[i] = false
             s.lox[i] = ox; s.loy[i] = oy; s.loz[i] = oz
             s.rox[i] = ox; s.roy[i] = oy; s.roz[i] = oz
-            if (s.intersectSurface(ox, oy, oz, dx, dy, dz, hubHit)) {
-                s.ax[i] = hubHit[0].coerceIn(-7f, 7f)
-                s.az[i] = hubHit[1].coerceIn(-3f, 3.6f)
-            }
+            s.setAimDirection(i, dx, dy, dz)
             if (tvApp == TvApp.SABER) tvSaber?.setSaber(i, dx, dy, dz, true)
             s.pressed[i] = s.pressed[i] || fAim.click(i, now)                  // toque curto = gatilho
         }
@@ -1279,9 +1396,7 @@ class VrRoomActivity : Activity() {
                 hubYaw0[i] = c.yaw
                 toast("Controle " + (if (i == 0) "esquerdo" else "direito") + " conectado (" + c.source + ")")
             }
-            var yaw = c.yaw - hubYaw0[i]
-            while (yaw > 180f) yaw -= 360f
-            while (yaw < -180f) yaw += 360f
+            var yaw = wrapDegrees(c.yaw - hubYaw0[i])
             var pitch = c.pitch
             if (hubInvYaw) yaw = -yaw
             if (hubInvPitch) pitch = -pitch
@@ -1291,14 +1406,12 @@ class VrRoomActivity : Activity() {
                 val dtS = ((now - hubLastMs).coerceIn(1L, 50L)) / 1000f
                 if (!hubSInit[i]) { hubSY[i] = yaw; hubSP[i] = pitch; hubSInit[i] = true }
                 else {
-                    var ey = yaw - hubSY[i]
-                    while (ey > 180f) ey -= 360f
-                    while (ey < -180f) ey += 360f
+                    val ey = wrapDegrees(yaw - hubSY[i])
                     val ep = pitch - hubSP[i]
                     val err = kotlin.math.sqrt(ey * ey + ep * ep)
                     val tau = 0.05f / (1f + err / 6f)
                     val al = 1f - kotlin.math.exp(-dtS / tau)
-                    hubSY[i] += ey * al
+                    hubSY[i] = wrapDegrees(hubSY[i] + ey * al)
                     hubSP[i] += ep * al
                 }
                 yaw = hubSY[i]; pitch = hubSP[i]
@@ -1315,10 +1428,7 @@ class VrRoomActivity : Activity() {
             s.laserHand[i] = false
             s.lox[i] = ox; s.loy[i] = oy; s.loz[i] = oz
             s.rox[i] = ox; s.roy[i] = oy; s.roz[i] = oz
-            if (s.intersectSurface(ox, oy, oz, dx, dy, dz, hubHit)) {
-                s.ax[i] = hubHit[0].coerceIn(-7f, 7f)
-                s.az[i] = hubHit[1].coerceIn(-3f, 3.6f)
-            }
+            s.setAimDirection(i, dx, dy, dz)
             val b = c.buttons
             val trig = (b and (ControllerUdp.BTN_TRIGGER or ControllerUdp.BTN_R2)) != 0
             s.pressed[i] = s.pressed[i] || trig
@@ -1366,10 +1476,7 @@ class VrRoomActivity : Activity() {
         s.laserHand[1] = false
         s.lox[1] = ox; s.loy[1] = oy + 0.05f; s.loz[1] = oz - 0.12f
         s.rox[1] = ox; s.roy[1] = oy; s.roz[1] = oz
-        if (s.intersectSurface(ox, oy, oz, g[0], g[1], g[2], hubHit)) {
-            s.ax[1] = hubHit[0].coerceIn(-7f, 7f)
-            s.az[1] = hubHit[1].coerceIn(-3f, 3.6f)
-        }
+        s.setAimDirection(1, g[0], g[1], g[2])
     }
 
     private fun updateDwell(now: Long) {
@@ -1390,8 +1497,11 @@ class VrRoomActivity : Activity() {
             lastFrameNs = frameTimeNanos
             val now = SystemClock.uptimeMillis()
 
-            @Suppress("DEPRECATION")
-            state.rotation = fixedRotation()
+            val rotation = fixedRotation()
+            if (state.rotation != rotation) {
+                state.rotation = rotation
+                updateTracking()
+            }
 
             // D-pad contínuo (janela) só quando o teclado está fechado
             if (padToMoon) { /* MODO GAMEPAD: o d-pad é do jogo, não redimensiona/afasta a tela */ }
@@ -1434,7 +1544,7 @@ class VrRoomActivity : Activity() {
 
     /** Painel de diagnóstico: mostra em que etapa o ARCore e o rastreador de mãos estão. */
     private fun refreshStatus(now: Long) {
-        if (!state.handsOn || now - lastHud < 250) return
+        if (now - lastHud < 250) return
         lastHud = now
         val ar = when (state.arState) {
             0 -> "desligado"
@@ -1449,7 +1559,8 @@ class VrRoomActivity : Activity() {
         }
         val l1 = "GL ${state.glFps} fps  |  ARCore: $ar  |  Mãos: $hs"
         var l2 = tracker?.info() ?: "tracker não iniciado"
-        if (renderer.camErr.isNotEmpty()) l2 += " | ${renderer.camErr}"
+        if (handCamera?.closing == false && cameraError.isEmpty()) l2 += " | Camera2"
+        if (cameraError.isNotEmpty()) l2 += " | $cameraError"
         if (renderer.arErr.isNotEmpty()) l2 += " | erro AR: ${renderer.arErr}"
         val sig = l1 + l2
         if (sig != hudSig) {
@@ -1568,6 +1679,7 @@ class VrRoomActivity : Activity() {
         val s = state
         for (i in 0..1) {
             s.laserHand[i] = false
+            s.directedAim[i] = false
             s.ballOn[i] = false
             val ox = s.headX + (if (i == 0) -0.28f else 0.28f)
             val oy = s.headY + 0.45f
@@ -1762,37 +1874,20 @@ class VrRoomActivity : Activity() {
         val ox = s.rox[i]
         val oy = s.roy[i]
         val oz = s.roz[i]
+        val directed = s.directedAim[i]
+        val onSurface = !directed || s.intersectAim(i, hitTmp)
+        if (directed && onSurface) {
+            s.ax[i] = hitTmp[0]
+            s.az[i] = hitTmp[1]
+        }
         val sA = s.ax[i]
         val zA = s.az[i]
-        s.surfPoint(sA, zA, 0f, pt)          // ponto de mira na superfície da janela
         var kind = Hit.NONE
         var idx = -1
-        var t = 1f
 
-        // 1) teclado (plano flutuante; acompanha a órbita escolhida com a barra dele)
-        if (s.kbVisible) {
-            val g = s.kb; val kr = s.kbRot
-            val nx = -kr[1]; val ny = -kr[4]; val nz = -kr[7]                       // normal do teclado (aponta para o usuário)
-            val dx = pt[0] - ox; val dy = pt[1] - oy; val dz = pt[2] - oz
-            val den = dx * nx + dy * ny + dz * nz
-            if (abs(den) > 1e-4f) {
-                val tt = ((g.cx - ox) * nx + (g.cy - oy) * ny + (g.cz - oz) * nz) / den
-                if (tt > 0f && tt < 1f) {
-                    val rx = ox + tt * dx - g.cx; val ry = oy + tt * dy - g.cy; val rz = oz + tt * dz - g.cz
-                    val u = (rx * kr[0] + ry * kr[3] + rz * kr[6]) / g.w + 0.5f
-                    val v = 0.5f - (rx * kr[2] + ry * kr[5] + rz * kr[8]) / g.h
-                    if (u in 0f..1f && v in 0f..1f) {
-                        if (ui.inKbBar(u, v)) kind = Hit.KBBAR else { kind = Hit.KB; idx = ui.keyAt(u, v) }
-                        t = tt
-                    }
-                }
-            }
-        }
-
-        // 2) itens sobre a superfície da janela (coordenadas s/z)
-        if (kind == Hit.NONE) {
+        if (onSurface) {
             val hs = s.handle() * 0.9f
-            if (!s.screenHidden) for (c in 0..3) {                // cantos de redimensionar (aparecem quando você aponta para a tela)
+            if (!s.screenHidden) for (c in 0..3) {
                 if (abs(sA - s.cornerS(c)) < hs && abs(zA - s.cornerZ(c)) < hs) {
                     kind = Hit.CORNER; idx = c; break
                 }
@@ -1806,12 +1901,43 @@ class VrRoomActivity : Activity() {
             if (kind == Hit.NONE && !s.screenHidden && inRect(s.win, sA, zA)) kind = Hit.WIN
         }
 
+        if (!directed || kind != Hit.NONE) {
+            s.surfPoint(sA, zA, 0f, pt)
+        } else {
+            val ray = s.aimDirection[i]
+            pt[0] = ox + ray[0] * 20f
+            pt[1] = oy + ray[1] * 20f
+            pt[2] = oz + ray[2] * 20f
+        }
+
+        // O teclado pode estar em qualquer direção. Um alvo na tela o encobre se estiver mais perto.
+        var t = 1f
+        if (s.kbVisible) {
+            val g = s.kb; val kr = s.kbRot
+            val nx = -kr[1]; val ny = -kr[4]; val nz = -kr[7]
+            val dx = pt[0] - ox; val dy = pt[1] - oy; val dz = pt[2] - oz
+            val den = dx * nx + dy * ny + dz * nz
+            if (abs(den) > 1e-4f) {
+                val tt = ((g.cx - ox) * nx + (g.cy - oy) * ny + (g.cz - oz) * nz) / den
+                if (tt > 0f && tt < 1f) {
+                    val rx = ox + tt * dx - g.cx; val ry = oy + tt * dy - g.cy; val rz = oz + tt * dz - g.cz
+                    val u = (rx * kr[0] + ry * kr[3] + rz * kr[6]) / g.w + 0.5f
+                    val v = 0.5f - (rx * kr[2] + ry * kr[5] + rz * kr[8]) / g.h
+                    if (u in 0f..1f && v in 0f..1f) {
+                        if (ui.inKbBar(u, v)) { kind = Hit.KBBAR; idx = -1 }
+                        else { kind = Hit.KB; idx = ui.keyAt(u, v) }
+                        t = tt
+                    }
+                }
+            }
+        }
+
         if (kind == Hit.KB || kind == Hit.KBBAR) {
             s.hitX[i] = ox + t * (pt[0] - ox)
             s.hitY[i] = oy + t * (pt[1] - oy)
             s.hitZ[i] = oz + t * (pt[2] - oz)
         } else {
-            s.surfPoint(sA, zA, 0.012f, pt)
+            if (!directed || kind != Hit.NONE) s.surfPoint(sA, zA, 0.012f, pt)
             s.hitX[i] = pt[0]
             s.hitY[i] = pt[1]
             s.hitZ[i] = pt[2]
@@ -1875,12 +2001,12 @@ class VrRoomActivity : Activity() {
                     (dStartW[i] + 2f * dSide[i] * (state.ax[i] - dStartAx[i])).coerceIn(1.2f, 7.5f)
                 D_MOVE -> {
                     rayAngles(i, rayTmp)
-                    state.scrAz = wrap180(dOrb0[i][0] + wrap180(rayTmp[0] - dRay0[i][0]))
+                    state.scrAz = wrapDegrees(dOrb0[i][0] + wrapDegrees(rayTmp[0] - dRay0[i][0]))
                     state.scrEl = (dOrb0[i][1] + (rayTmp[1] - dRay0[i][1])).coerceIn(-60f, 60f)
                 }
                 D_KBMOVE -> {
                     rayAngles(i, rayTmp)
-                    state.kbAz = (dOrb0[i][0] + wrap180(rayTmp[0] - dRay0[i][0])).coerceIn(-80f, 80f)
+                    state.kbAz = (dOrb0[i][0] + wrapDegrees(rayTmp[0] - dRay0[i][0])).coerceIn(-80f, 80f)
                     state.kbEl = (dOrb0[i][1] + (rayTmp[1] - dRay0[i][1])).coerceIn(-45f, 45f)
                     state.updateGeom()
                 }
@@ -2148,12 +2274,17 @@ class VrRoomActivity : Activity() {
             VrUi.B_CURVE -> state.curved = !state.curved
             VrUi.B_DOF -> {
                 state.sixDof = !state.sixDof
-                if (state.sixDof) startAr() else if (!state.handsOn && !state.passthrough) { stopAr(); state.arState = 0 }
+                cameraPermissionRequested = false
+                resetCameraAttempts()
+                updateTracking()
             }
             VrUi.B_HANDS -> {
                 state.handsOn = !state.handsOn
-                stopAr()
-                startAr()
+                cameraPermissionRequested = false
+                cameraFailures = 0
+                cameraRetryAt = 0
+                cameraError = ""
+                updateTracking()
             }
             VrUi.B_HLASER -> state.handLasers = !state.handLasers
             VrUi.B_TWO -> {
@@ -2166,8 +2297,11 @@ class VrRoomActivity : Activity() {
             }
             VrUi.B_CAM -> {
                 state.passthrough = !state.passthrough
-                stopAr()
-                startAr()
+                cameraPermissionRequested = false
+                cameraFailures = 0
+                cameraRetryAt = 0
+                cameraError = ""
+                updateTracking()
             }
             VrUi.B_CENTER -> { state.recenter = true; extras?.recenter() }
             VrUi.B_EXIT -> exitVr()

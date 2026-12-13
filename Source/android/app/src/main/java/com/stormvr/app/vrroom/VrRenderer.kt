@@ -290,8 +290,50 @@ class VrRenderer(
     override fun onAccuracyChanged(s: Sensor?, a: Int) {}
 
     // ---------- ARCore (posição 6DoF) ----------
-    @Volatile var arSession: Session? = null
-    @Volatile var arRunning = false
+    private var arSession: Session? = null
+    var onArFailure: (Session, String) -> Unit = { _, _ -> }
+
+    @Synchronized fun attachAr(session: Session) {
+        arSession = session
+        arTexSet = false
+        geomRot = -1
+        lastArTs = 0
+        arFailures = 0
+        lastArImageNs = 0
+        yawInit = false
+        haveRaw = false
+        haveRaw0 = false
+        posInit = false
+        arErr = ""
+    }
+
+    @Synchronized fun detachAr() {
+        arSession = null
+        arBackground = false
+    }
+
+    @Volatile internal var handCamera: HandCamera? = null
+    @Volatile internal var previewTexture: SurfaceTexture? = null
+        private set
+    private val captureLock = Any()
+    private val capturePose = FloatArray(16)
+    private var capturePoseReady = false
+
+    internal fun submitCameraImage(image: android.media.Image, geometry: CameraImageGeometry) {
+        val tr = tracker ?: return
+        if (!st.handsOn || !tr.ready) return
+        tr.submit { job ->
+            synchronized(captureLock) {
+                if (!capturePoseReady) return@submit false
+                capturePose.copyInto(job.pose)
+            }
+            geometry.fill(job)
+            job.copyFrom(image)
+            job.tsNs = image.timestamp
+            job.submitNs = System.nanoTime()
+            true
+        }
+    }
     @Volatile var tracker: HandTracker? = null
     @Volatile var sensorOrientation = 90
     private var arTexId = 0
@@ -300,6 +342,8 @@ class VrRenderer(
     private var geomW = 0
     private var geomH = 0
     private var lastArTs = 0L
+    private var arFailures = 0
+    private var lastArImageNs = 0L
     private val arM = FloatArray(16)
     @Volatile private var yawOff = 0f
     private var yawInit = false
@@ -322,10 +366,11 @@ class VrRenderer(
     }
 
     /** Lê a pose do ARCore (se houver frame novo) e guarda a posição da câmera. */
-    private fun updateAr(imuFx: Float, imuFy: Float) {
+    @Synchronized private fun updateAr(imuFx: Float, imuFy: Float) {
         val s = arSession
-        if ((!st.sixDof && !st.handsOn && !st.passthrough) || s == null || !arRunning) {
+        if (!st.sixDof || s == null) {
             st.arState = 0
+            haveRaw = false
             haveRaw0 = false
             needP0 = true
             return
@@ -358,6 +403,7 @@ class VrRenderer(
                     bgUvBuf.put(bgUv)
                     bgUvBuf.position(0)
                     cam.getProjectionMatrix(arProj, 0, 0.05f, 60f)
+                    arBackground = true
                     bgReady = true
                 } catch (_: Exception) {
                 }
@@ -413,23 +459,47 @@ class VrRenderer(
 
             }
 
-            // manda a imagem da câmera para o rastreador de mãos (só quando ele está livre = menor latência).
-            // Funciona mesmo que o 6DoF esteja "perdido" (ex.: mãos cobrindo a câmera): nesse caso usa o giroscópio.
+            // Uma única câmera traseira: com 6DoF ativo, reaproveita o quadro e a pose do ARCore.
             val tr = tracker
-            if (newFrame && st.handsOn && tr != null && tr.ready) {
-                submitHandFrame(frame, cam.imageIntrinsics, tr, tracking && haveRaw0 && st.sixDof)
+            if (st.handsOn && tr?.ready == true) {
+                val now = System.nanoTime()
+                if (lastArImageNs == 0L) lastArImageNs = now
+                if (newFrame && submitHandFrame(frame, cam.imageIntrinsics, tr, tracking && haveRaw0)) {
+                    lastArImageNs = now
+                }
+                if (now - lastArImageNs > 3_000_000_000L) {
+                    failAr(s, "sem quadros para as mãos")
+                    return
+                }
+            } else {
+                lastArImageNs = 0L
             }
+            arErr = ""
+            arFailures = 0
         } catch (e: Exception) {
             st.arState = 1
             arErr = e.javaClass.simpleName
+            if (++arFailures >= 3 || e is com.google.ar.core.exceptions.CameraNotAvailableException) {
+                failAr(s, arErr)
+            }
         }
     }
 
+    private fun failAr(session: Session, reason: String) {
+        detachAr()
+        arErr = reason
+        onArFailure(session, reason)
+    }
+
     @Volatile var arErr = ""
-    @Volatile var camErr = ""
 
     // fundo "câmera" (passthrough)
-    @Volatile private var bgReady = false
+    private var bgReady = false
+    @Volatile private var arBackground = false
+    private var previewTexId = 0
+    private var lastPreviewCamera: HandCamera? = null
+    private var previousPreviewTimestamp = 0L
+    private val previewTransform = FloatArray(16)
     private val bgNdc = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
     private val bgUv = FloatArray(8)
     private val arProj = FloatArray(16)
@@ -467,13 +537,7 @@ class VrRenderer(
                 if (vy > 0f) 90 else 270
             }
         } catch (_: Exception) {
-            val rotDeg = when (st.rotation) {
-                Surface.ROTATION_90 -> 90
-                Surface.ROTATION_180 -> 180
-                Surface.ROTATION_270 -> 270
-                else -> 0
-            }
-            return ((sensorOrientation - rotDeg) % 360 + 360) % 360
+            return CameraImageGeometry.rotationForDisplay(sensorOrientation, st.rotation)
         }
     }
 
@@ -505,15 +569,13 @@ class VrRenderer(
         intr: com.google.ar.core.CameraIntrinsics,
         tr: HandTracker,
         useArPose: Boolean
-    ) {
-        var img: android.media.Image? = null
-        try {
-            val im = frame.acquireCameraImage()
-            img = im
+    ): Boolean = try {
+        frame.acquireCameraImage().use { im ->
             val rot = imageRotation(frame)
             tr.submit { j ->
                 j.copyFrom(im)
-                if (useArPose) eyeToSceneFromAr(j.pose) else Matrix.invertM(j.pose, 0, view, 0)
+                if (useArPose) eyeToSceneFromAr(j.pose)
+                else if (!Matrix.invertM(j.pose, 0, view, 0)) return@submit false
                 j.fx = intr.focalLength[0]
                 j.fy = intr.focalLength[1]
                 j.cx = intr.principalPoint[0]
@@ -521,13 +583,11 @@ class VrRenderer(
                 j.rot = rot
                 j.tsNs = frame.timestamp
                 j.submitNs = System.nanoTime()
+                true
             }
-            camErr = ""
-        } catch (e: Exception) {
-            camErr = "câmera: ${e.javaClass.simpleName}"
-        } finally {
-            try { img?.close() } catch (_: Exception) {}
         }
+    } catch (_: com.google.ar.core.exceptions.NotYetAvailableException) {
+        false
     }
 
     /** As mãos chegam do rastreador a ~15-30 Hz: prevemos o movimento e suavizamos a cada quadro (fluidez). */
@@ -700,10 +760,15 @@ class VrRenderer(
         ui.status.initTexture()
 
         val ext = GLES11Ext.GL_TEXTURE_EXTERNAL_OES
-        val t = IntArray(2)
-        GLES20.glGenTextures(2, t, 0)
+        val t = IntArray(3)
+        GLES20.glGenTextures(t.size, t, 0)
         texId = t[0]
         arTexId = t[1]
+        previewTexId = t[2]
+        releaseCameraPreview()
+        previewTexture = SurfaceTexture(previewTexId)
+        lastPreviewCamera = null
+        arBackground = false
         arTexSet = false
         for (id in t) {
             GLES20.glBindTexture(ext, id)
@@ -850,7 +915,7 @@ class VrRenderer(
         ui.status.uploadIfDirty()
         if (st.kbVisible) ui.keyboard.uploadIfDirty()
         if (st.fullscreen) {
-            if (st.pcMode) updateHead()                       // modo PC em tela cheia: mantém câmera/mãos/cabeça ativas
+            if (st.pcMode) { updateHead(); if (st.passthrough && !arBackground) prepareCameraBackground(width.toFloat() / height) }                       // modo PC em tela cheia: mantém câmera/mãos/cabeça ativas
             drawFullscreen(); return
         }
         updateHead()
@@ -891,7 +956,7 @@ class VrRenderer(
 
     private fun updateHead() {
         // modo câmera: a janela usa a rotação do instante da imagem (mesmo atraso do vídeo) => não "nada" no mundo real
-        val syncPass = st.passthrough && bgReady && haveRaw0 && (System.nanoTime() - lastTrackedNs) < 200_000_000L
+        val syncPass = st.passthrough && arBackground && bgReady && haveRaw0 && (System.nanoTime() - lastTrackedNs) < 200_000_000L
         if (syncPass) {
             val target = SystemClock.elapsedRealtimeNanos() - arLatNs - 12_000_000L
             synchronized(lock) { rotationAt(target, rotTmp) }
@@ -913,6 +978,7 @@ class VrRenderer(
         val imuFx = -rotMap[2]
         val imuFy = -rotMap[6]
 
+        if (!arBackground) bgReady = false
         updateAr(imuFx, imuFy)
 
         if (st.recenter && abs(imuFx) + abs(imuFy) > 0.1f) {
@@ -953,7 +1019,7 @@ class VrRenderer(
             dsy = (dx * s + dy * c).coerceIn(-1.6f, 1.9f)
             dsz = dz.coerceIn(-0.9f, 0.9f)
         }
-        if (!st.sixDof && st.extrasActive) {             // 3DoF + extras: inclinou a cabeça = vai para o lado; barômetro = agachou
+        if (st.arState == 0 && st.extrasActive) {             // 3DoF + extras: inclinou a cabeça = vai para o lado; barômetro = agachou
             val gx = st.gaze[0]; val gy = st.gaze[1]; val gn = kotlin.math.sqrt(gx * gx + gy * gy)
             if (gn > 0.25f) { dsx += st.extraLean * gy / gn; dsy += -st.extraLean * gx / gn }
             dsz += st.extraDrop
@@ -972,6 +1038,9 @@ class VrRenderer(
         st.gaze[0] = -view[2]; st.gaze[1] = -view[6]; st.gaze[2] = -view[10]     // para onde a cabeça aponta (clique por olhar)
         publishHeadPose(dsx, dsy, dsz, st.sixDof && haveRaw && haveRaw0)
 
+        synchronized(captureLock) {
+            capturePoseReady = Matrix.invertM(capturePose, 0, view, 0)
+        }
         updateHands()
     }
 
@@ -1015,13 +1084,57 @@ class VrRenderer(
 
     private fun renderEye(x: Int, y: Int, w: Int, h: Int, shift: Float, fov: Float) {
         GLES20.glViewport(x, y, w, h)
-        if (st.passthrough && bgReady) System.arraycopy(arProj, 0, proj, 0, 16)
-        else Matrix.perspectiveM(proj, 0, fov, w.toFloat() / h, 0.05f, 60f)
+        if (st.passthrough && arBackground && bgReady) System.arraycopy(arProj, 0, proj, 0, 16)
+        else if (!st.passthrough || !prepareCameraBackground(w.toFloat() / h)) {
+            Matrix.perspectiveM(proj, 0, fov, w.toFloat() / h, 0.05f, 60f)
+        }
         Matrix.setIdentityM(tr, 0)
         tr[12] = shift
         Matrix.multiplyMM(eyeView, 0, tr, 0, view, 0)
         Matrix.multiplyMM(vp, 0, proj, 0, eyeView, 0)
         drawScene()
+    }
+
+    fun releaseCameraPreview() {
+        previewTexture?.release()
+        previewTexture = null
+    }
+
+    private fun prepareCameraBackground(aspect: Float): Boolean {
+        bgReady = false
+        val camera = handCamera ?: return false
+        val geometry = camera.geometry ?: return false
+        val texture = previewTexture ?: return false
+        if (camera !== lastPreviewCamera) {
+            lastPreviewCamera = camera
+            // Descarta a textura retida pela sessão anterior.
+            previousPreviewTimestamp = texture.timestamp
+        }
+        texture.updateTexImage()
+        if (texture.timestamp == 0L || texture.timestamp == previousPreviewTimestamp) return false
+        texture.getTransformMatrix(previewTransform)
+        val imageW = geometry.orientedWidth.toFloat()
+        val imageH = geometry.orientedHeight.toFloat()
+        val cropW = minOf(imageW, imageH * aspect)
+        val cropH = minOf(imageH, imageW / aspect)
+
+        bgUvBuf.position(0)
+        for (i in bgNdc.indices step 2) {
+            val u = 0.5f + bgNdc[i] * cropW / (2f * imageW)
+            val v = 0.5f + bgNdc[i + 1] * cropH / (2f * imageH)
+            val rawU = when (geometry.rotation) { 90 -> 1f - v; 180 -> 1f - u; 270 -> v; else -> u }
+            val rawV = when (geometry.rotation) { 90 -> u; 180 -> 1f - v; 270 -> 1f - u; else -> v }
+            bgUvBuf.put(previewTransform[0] * rawU + previewTransform[4] * rawV + previewTransform[12])
+            bgUvBuf.put(previewTransform[1] * rawU + previewTransform[5] * rawV + previewTransform[13])
+        }
+        bgUvBuf.position(0)
+        val cx = geometry.orientedCx - (imageW - cropW) / 2f
+        val cy = geometry.orientedCy - (imageH - cropH) / 2f
+        val near = 0.05f
+        Matrix.frustumM(proj, 0, -cx * near / geometry.orientedFx, (cropW - cx) * near / geometry.orientedFx,
+            -(cropH - cy) * near / geometry.orientedFy, cy * near / geometry.orientedFy, near, 60f)
+        bgReady = true
+        return true
     }
 
     // =====================================================================  cena
@@ -1031,7 +1144,7 @@ class VrRenderer(
         GLES20.glDepthMask(false)
         GLES20.glUseProgram(bgProg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, arTexId)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, if (arBackground) arTexId else previewTexId)
         GLES20.glUniform1i(bgSampler, 0)
         GLES20.glEnableVertexAttribArray(bgPos)
         GLES20.glEnableVertexAttribArray(bgUvLoc)
@@ -1396,11 +1509,12 @@ class VrRenderer(
 
             if (!st.laserHand[i]) {
                 val dx = tx - ox; val dy = ty - oy; val dz = tz - oz
-                val l = sqrt(dx * dx + dy * dy + dz * dz)
+                val l = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-4f)
                 drawBeam(ox - dx / l * 0.18f, oy - dy / l * 0.18f, oz - dz / l * 0.18f,
                     ox, oy, oz, 0.03f, cWand)
             }
 
+            if (st.directedAim[i] && st.hoverKind[i] == Hit.NONE) continue
             val ds = if (st.laserHand[i]) (if (pressed) 0.05f else 0.03f) else (if (pressed) 0.07f else 0.045f)
             if (st.hoverKind[i] == Hit.KB || st.hoverKind[i] == Hit.KBBAR) {
                 // ponto sobre o teclado (plano, acompanha a órbita do teclado)

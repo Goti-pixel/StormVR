@@ -463,9 +463,11 @@ class StormSaberPane(ctx: Context) : FrameLayout(ctx) {
             hand[i][0] = if (i == 0) -HAND_X else HAND_X; hand[i][1] = HAND_D; hand[i][2] = HAND_Z
             val n = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-4f)
             var ux = dx / n; var uy = dy / n; var uz = dz / n
-            if (AIM_GAIN != 1f && uy > 0.05f) {                                  // amplifica o ângulo em relação à frente: pequenos giros do pulso alcançam as pistas das pontas
-                val yaw = atan2(ux, uy); val pit = atan2(uz, hypot(ux, uy))
-                val y2 = (yaw * AIM_GAIN).coerceIn(-1.45f, 1.45f); val p2 = (pit * AIM_GAIN).coerceIn(-1.45f, 1.45f)
+            if (AIM_GAIN != 1f) {
+                val yaw = atan2(ux, uy)
+                val pitch = atan2(uz, hypot(ux, uy))
+                val y2 = applySaberGain(yaw, AIM_GAIN, kotlin.math.PI.toFloat())
+                val p2 = applySaberGain(pitch, AIM_GAIN, (kotlin.math.PI / 2).toFloat())
                 ux = sin(y2) * cos(p2); uy = cos(y2) * cos(p2); uz = sin(p2)
             }
             tip[i][0] = hand[i][0] + ux * SABER_LEN; tip[i][1] = hand[i][1] + uy * SABER_LEN; tip[i][2] = hand[i][2] + uz * SABER_LEN

@@ -173,6 +173,23 @@ class VrState {
     val az = floatArrayOf(0.5f, 0.5f)
     val lastMove = LongArray(2)
 
+    // Raios dos controles orientáveis; o analógico continua mirando por coordenadas de superfície.
+    val directedAim = BooleanArray(2)
+    val aimDirection = Array(2) { FloatArray(3) }
+
+    fun setAimDirection(i: Int, dx: Float, dy: Float, dz: Float) {
+        val direction = aimDirection[i]
+        direction[0] = dx
+        direction[1] = dy
+        direction[2] = dz
+        directedAim[i] = true
+    }
+
+    fun intersectAim(i: Int, out: FloatArray): Boolean {
+        val direction = aimDirection[i]
+        return intersectSurface(rox[i], roy[i], roz[i], direction[0], direction[1], direction[2], out)
+    }
+
     // resultado do raycast (preenchido pela UI thread, lido pela GL thread)
     val hitX = floatArrayOf(-0.7f, 0.7f)
     val hitY = floatArrayOf(3f, 3f)
